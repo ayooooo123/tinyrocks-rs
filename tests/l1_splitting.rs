@@ -96,7 +96,12 @@ fn l1_splits_and_preserves_untouched_middle_ssts_with_rocksdb_interop() {
         );
     }
     let scanned = db
-        .scan_cf("corestore", Some(b"c02:"), Some(b"c03:"), ScanDirection::Forward)
+        .scan_cf(
+            "corestore",
+            Some(b"c02:"),
+            Some(b"c03:"),
+            ScanDirection::Forward,
+        )
         .unwrap();
     assert_eq!(scanned.len(), 24);
     db.flush_wal(true).unwrap();
