@@ -224,12 +224,7 @@ impl Db {
                 .write(true)
                 .truncate(false)
                 .open(dir.join("LOCK"))?;
-            lf.try_lock().map_err(|_| {
-                Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "LOCK is already held by another process",
-                ))
-            })?;
+            try_lock_exclusive(&lf)?;
             Some(lf)
         };
 
@@ -1584,7 +1579,11 @@ impl Db {
                 oldest_blob = oldest_blob.min(file_number);
             }
         }
-        let oldest_blob = if oldest_blob == u64::MAX { 0 } else { oldest_blob };
+        let oldest_blob = if oldest_blob == u64::MAX {
+            0
+        } else {
+            oldest_blob
+        };
         let shard_lo = shard.first().unwrap().0.user_key.as_slice();
         let shard_hi = shard.last().unwrap().0.user_key.as_slice();
         let shard_rdels: Vec<RangeTombstone> = range_dels
@@ -1697,5 +1696,78 @@ fn insert_if_newer(
         None => {
             map.insert(key, (seqno, vtype, val));
         }
+    }
+}
+
+fn try_lock_exclusive(file: &File) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // Rust's std `File::try_lock` stubs out 32-bit Android (`armv7-linux-androideabi`)
+        // with `Unsupported`; calling Bionic's `flock(2)` directly works on all Android ABIs.
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        unsafe extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        loop {
+            // SAFETY: `file` owns a valid open file descriptor for the duration of this call.
+            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "LOCK is already held by another process",
+                    )));
+                }
+                _ => return Err(Error::Io(err)),
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "LOCK is already held by another process",
+            ))),
+            Err(std::fs::TryLockError::Error(err)) => Err(Error::Io(err)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_lock_rejects_second_writer_until_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open_rw(dir.path(), &["default"]).expect("first open");
+
+        let err = match Db::open_rw(dir.path(), &["default"]) {
+            Ok(_) => panic!("second writer open should fail while LOCK is held"),
+            Err(err) => err,
+        };
+        match err {
+            Error::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::WouldBlock);
+                assert!(
+                    io_err.to_string().contains("LOCK is already held"),
+                    "unexpected error: {io_err}"
+                );
+            }
+            other => panic!("expected WouldBlock Io error, got {other:?}"),
+        }
+
+        drop(db);
+        Db::open_rw(dir.path(), &["default"]).expect("reopen after drop");
     }
 }
