@@ -141,9 +141,9 @@ fn put_custom_varint(dst: &mut Vec<u8>, tag: u32, val: u64) {
 }
 
 /// Syncs directory entries for `dir` so newly created/renamed SST, blob, WAL, and
-/// `CURRENT` entries survive power loss. Surfaces open and sync errors (ignoring only
-/// unsupported directory-fsync errnos such as `EINVAL`, `ENOTTY`, and `ENOTSUP`;
-/// non-Unix targets do not sync directory handles).
+/// `CURRENT` entries survive power loss. Surfaces open and sync errors (on Apple, retries
+/// plain `fsync(2)` after any `F_FULLFSYNC` error; ignores only `EINVAL` from plain
+/// directory `fsync`; non-Unix targets do not sync directory handles).
 pub fn sync_dir(dir: &Path) -> Result<()> {
     fs_ops::sync_dir(dir)?;
     Ok(())

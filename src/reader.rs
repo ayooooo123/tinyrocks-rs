@@ -132,6 +132,7 @@ pub struct Db {
     unsynced_live_wals: BTreeSet<u64>,
     wal_writer: Option<LogWriter<BufWriter<HookedFile>>>,
     write_poisoned: Option<String>,
+    wal_recovery_corruption: Option<String>,
     cfs: BTreeMap<String, ColumnFamilyEngine>,
     cf_id_to_name: HashMap<u32, String>,
     blob_readers: Mutex<HashMap<u64, Arc<BlobFileReader>>>,
@@ -192,6 +193,7 @@ impl Db {
             unsynced_live_wals: BTreeSet::new(),
             wal_writer: None,
             write_poisoned: None,
+            wal_recovery_corruption: None,
             cfs,
             cf_id_to_name,
             blob_readers: Mutex::new(HashMap::new()),
@@ -328,42 +330,17 @@ impl Db {
         wal_files.sort_by_key(|(num, _)| *num);
 
         let newest_wal_num = wal_files.last().map(|(num, _)| *num);
-        let mut torn_newest_wal: Option<(PathBuf, usize)> = None;
         let mut last_sequence = version.last_sequence;
         let mut next_file_number = version.next_file_number;
+        for (wal_num, _) in &wal_files {
+            if *wal_num >= next_file_number {
+                next_file_number = *wal_num + 1;
+            }
+        }
+
         let mut cfs = BTreeMap::new();
         let mut cf_id_to_name = HashMap::new();
-
         for cf_state in version.column_families.values() {
-            let mut memtable = MemTable::default();
-            let mut memtable_bytes = 0usize;
-            for (wal_num, wal_path) in &wal_files {
-                if *wal_num >= cf_state.log_number {
-                    let bytes = std::fs::read(wal_path)?;
-                    // Only the newest WAL can have a physically truncated tail from an active write.
-                    let allow_tail = Some(*wal_num) == newest_wal_num;
-                    let valid_len = wal::replay_wal_file_with_valid_len(
-                        &bytes,
-                        cf_state.id,
-                        &mut memtable,
-                        &mut last_sequence,
-                        allow_tail,
-                    )?;
-                    if allow_tail && valid_len < bytes.len() {
-                        torn_newest_wal = Some((wal_path.clone(), valid_len));
-                    }
-                }
-                if *wal_num >= next_file_number {
-                    next_file_number = *wal_num + 1;
-                }
-            }
-            for (k, v) in &memtable.entries {
-                memtable_bytes += k.user_key.len() + 8;
-                if let MemValue::Value(b) = v {
-                    memtable_bytes += b.len();
-                }
-            }
-
             let mut max_epoch = 0u64;
             let mut opened_levels = Vec::with_capacity(cf_state.levels.len());
             for lvl in &cf_state.levels {
@@ -388,25 +365,230 @@ impl Db {
                 }
             }
 
-            let mut engine = ColumnFamilyEngine {
+            let engine = ColumnFamilyEngine {
                 id: cf_state.id,
                 log_number: cf_state.log_number,
-                memtable,
-                memtable_bytes,
+                memtable: MemTable::default(),
+                memtable_bytes: 0,
                 levels: opened_levels,
                 blob_files: cf_state.blob_files.clone(),
                 all_range_dels: Vec::new(),
                 next_epoch: max_epoch + 1,
             };
-            engine.rebuild_range_dels();
             cf_id_to_name.insert(cf_state.id, cf_state.name.clone());
             cfs.insert(cf_state.name.clone(), engine);
         }
 
-        // Open a fresh WAL file for new writes when read-write, repair any torn tail on the
-        // previous newest WAL before it becomes an older WAL, and clean up orphaned files.
+        // Replay live WAL files in ascending order with RocksDB POINT_IN_TIME semantics:
+        // a torn tail on the newest WAL is repaired; any other WAL corruption stops replay
+        // across all CFs at the first bad record, reports it, and opens cleanly.
+        let min_cf_log = cfs.values().map(|c| c.log_number).min().unwrap_or(0);
+        let mut torn_newest_wal: Option<(PathBuf, usize)> = None;
+        let mut wal_recovery_corruption: Option<String> = None;
+
+        'wal_replay: for (wal_num, wal_path) in &wal_files {
+            if *wal_num < min_cf_log {
+                continue;
+            }
+            let bytes = std::fs::read(wal_path)?;
+            let allow_tail = Some(*wal_num) == newest_wal_num;
+            let scan = crate::log::read_records_until_fault(&bytes, allow_tail);
+
+            for rec in scan.records {
+                let ops = match wal::decode_write_batch(&rec) {
+                    Ok(ops) => ops,
+                    Err(err @ Error::Unsupported(_)) => return Err(err),
+                    Err(err) => {
+                        let msg = format!(
+                            "wal {:06}.log point-in-time recovery stopped at corrupt WriteBatch: {err}",
+                            wal_num
+                        );
+                        eprintln!("tinyrocks: {msg}");
+                        wal_recovery_corruption = Some(msg);
+                        break 'wal_replay;
+                    }
+                };
+                for seq_op in ops {
+                    let cf_id = match &seq_op.op {
+                        BatchOp::Put { cf_id, .. }
+                        | BatchOp::Delete { cf_id, .. }
+                        | BatchOp::DeleteRange { cf_id, .. } => *cf_id,
+                    };
+                    if let Some(cf_name) = cf_id_to_name.get(&cf_id)
+                        && let Some(cf) = cfs.get_mut(cf_name)
+                        && *wal_num >= cf.log_number
+                    {
+                        wal::apply_op_to_memtable(&mut cf.memtable, seq_op.seqno, &seq_op.op);
+                    }
+                    if seq_op.seqno > last_sequence {
+                        last_sequence = seq_op.seqno;
+                    }
+                }
+            }
+
+            if let Some(err) = scan.fault {
+                let msg = format!(
+                    "wal {:06}.log point-in-time recovery stopped at corrupt record (valid prefix {} of {} bytes): {err}",
+                    wal_num,
+                    scan.valid_len,
+                    bytes.len()
+                );
+                eprintln!("tinyrocks: {msg}");
+                wal_recovery_corruption = Some(msg);
+                break;
+            }
+            if allow_tail && scan.valid_len < bytes.len() {
+                torn_newest_wal = Some((wal_path.clone(), scan.valid_len));
+            }
+        }
+
+        for cf in cfs.values_mut() {
+            let mut memtable_bytes = 0usize;
+            for (k, v) in &cf.memtable.entries {
+                memtable_bytes += k.user_key.len() + 8;
+                if let MemValue::Value(b) = v {
+                    memtable_bytes += b.len();
+                }
+            }
+            for rdel in &cf.memtable.range_dels {
+                memtable_bytes += rdel.start.len() + rdel.end.len() + 8;
+            }
+            cf.memtable_bytes = memtable_bytes;
+            cf.rebuild_range_dels();
+        }
+
+        // Open a fresh WAL file for new writes when read-write.
+        // - If WAL point-in-time recovery stopped on corruption: durably flush recovered
+        //   memtables to SST/blobs, advance every CF's manifest log_number past the corrupt
+        //   and any later WALs, retire only those WALs, and never delete SST/blob files.
+        // - Otherwise: repair any torn tail on the newest WAL before it becomes an older WAL,
+        //   open the new WAL, and clean up orphaned files.
         let (active_wal_number, live_wals, unsynced_live_wals, wal_writer) = if read_only {
             (0, Vec::new(), BTreeSet::new(), None)
+        } else if wal_recovery_corruption.is_some() {
+            let mut flushed_by_cf: Vec<(String, FlushedMemtable, SstReader)> = Vec::new();
+            for (cf_name, cf) in &cfs {
+                if cf.memtable.entries.is_empty() && cf.memtable.range_dels.is_empty() {
+                    continue;
+                }
+                let entries: Vec<(InternalKey, MemValue)> = cf
+                    .memtable
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let flushed = write_memtable_files(
+                    dir,
+                    &mut next_file_number,
+                    DEFAULT_BLOB_FILE_SIZE,
+                    true,
+                    cf.id,
+                    cf_name,
+                    cf.next_epoch,
+                    entries,
+                    &cf.memtable.range_dels,
+                )?;
+                let sst_path = dir.join(format!("{:06}.sst", flushed.sst_meta.number));
+                let reader = SstReader::open(&sst_path)?;
+                flushed_by_cf.push((cf_name.clone(), flushed, reader));
+            }
+
+            let wal_num = next_file_number;
+            next_file_number += 1;
+            let wal_path = dir.join(format!("{wal_num:06}.log"));
+            let wal_file = HookedFile::new(
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&wal_path)?,
+                &wal_path,
+                IoTarget::Wal,
+            );
+            manifest_writer::sync_dir(dir)?;
+
+            let mut edits: Vec<VersionEditBuilder> = Vec::with_capacity(cfs.len());
+            let mut flushed_map: HashMap<String, usize> = HashMap::new();
+            for (idx, (cf_name, _, _)) in flushed_by_cf.iter().enumerate() {
+                flushed_map.insert(cf_name.clone(), idx);
+            }
+            for (cf_name, cf) in &cfs {
+                let mut edit = VersionEditBuilder {
+                    column_family: cf.id,
+                    log_number: Some(wal_num),
+                    ..Default::default()
+                };
+                if let Some(&idx) = flushed_map.get(cf_name) {
+                    let flushed = &flushed_by_cf[idx].1;
+                    edit.new_files.push(flushed.sst_meta.clone());
+                    for bs in &flushed.finished_blobs {
+                        edit.blob_additions.push((
+                            bs.file_number,
+                            bs.total_blob_count,
+                            bs.total_blob_bytes,
+                        ));
+                    }
+                }
+                edits.push(edit);
+            }
+            if let Some(last_edit) = edits.last_mut() {
+                last_edit.next_file_number = Some(next_file_number);
+                last_edit.last_sequence = Some(last_sequence);
+            }
+            manifest_writer::append_edits_with_sync(dir, &manifest_name, &edits, true)?;
+
+            for (cf_name, flushed, reader) in flushed_by_cf {
+                if let Some(cf) = cfs.get_mut(&cf_name) {
+                    cf.memtable.entries.clear();
+                    cf.memtable.range_dels.clear();
+                    cf.memtable_bytes = 0;
+                    cf.next_epoch += 1;
+                    if cf.levels.is_empty() {
+                        cf.levels.push(Vec::new());
+                    }
+                    cf.levels[0].insert(
+                        0,
+                        OpenedSst {
+                            meta: flushed.sst_meta,
+                            reader,
+                        },
+                    );
+                    for bs in flushed.finished_blobs {
+                        cf.blob_files.insert(
+                            bs.file_number,
+                            BlobFileMeta {
+                                number: bs.file_number,
+                                total_blob_count: bs.total_blob_count,
+                                total_blob_bytes: bs.total_blob_bytes,
+                                garbage_blob_count: 0,
+                                garbage_blob_bytes: 0,
+                            },
+                        );
+                    }
+                    cf.rebuild_range_dels();
+                }
+            }
+            for cf in cfs.values_mut() {
+                cf.log_number = wal_num;
+            }
+
+            // Retire only the obsolete WALs strictly after MANIFEST + SSTs are durable.
+            // Never delete SST or blob files during WAL-corruption recovery.
+            for (old_wal_num, old_wal_path) in &wal_files {
+                if *old_wal_num < wal_num {
+                    let _ = fs_ops::remove_file(old_wal_path, IoTarget::Wal);
+                }
+            }
+
+            (
+                wal_num,
+                vec![wal_num],
+                BTreeSet::new(),
+                Some(LogWriter::new(
+                    BufWriter::with_capacity(WAL_BUF_BYTES, wal_file),
+                    0,
+                )),
+            )
         } else {
             if let Some((ref wal_path, valid_len)) = torn_newest_wal {
                 let wf = OpenOptions::new().write(true).open(wal_path)?;
@@ -461,6 +643,7 @@ impl Db {
             unsynced_live_wals,
             wal_writer,
             write_poisoned: None,
+            wal_recovery_corruption,
             cfs,
             cf_id_to_name,
             blob_readers: Mutex::new(HashMap::new()),
@@ -474,7 +657,7 @@ impl Db {
     /// Returns a diagnostic message if point-in-time WAL recovery stopped at a corrupt WAL
     /// record while opening this database.
     pub fn wal_recovery_corruption(&self) -> Option<&str> {
-        None
+        self.wal_recovery_corruption.as_deref()
     }
 
     pub fn cf_id(&self, cf_name: &str) -> Result<u32> {
@@ -681,83 +864,55 @@ impl Db {
             )
         };
 
-        // Write values >= MIN_BLOB_SIZE into rolling .blob files (capped at self.blob_file_size)
-        // and emit kTypeBlobIndex in the SST.
-        let mut blob_writer: Option<BlobFileWriter> = None;
-        let mut finished_blobs = Vec::new();
-        let mut sst_entries: Vec<(InternalKey, Vec<u8>)> = Vec::with_capacity(mem_entries.len());
-
-        for (ik, mv) in mem_entries {
-            match mv {
-                MemValue::Deletion => {
-                    sst_entries.push((ik, Vec::new()));
-                }
-                MemValue::Value(val) => {
-                    if val.len() >= MIN_BLOB_SIZE {
-                        if let Some(bw) = blob_writer.as_ref()
-                            && bw.current_bytes() >= self.blob_file_size
-                        {
-                            let sync = self.sync_on_flush;
-                            let stats = self.run_or_poison(
-                                blob_writer.take().unwrap().finish_with_sync(sync),
-                            )?;
-                            finished_blobs.push(stats);
-                        }
-                        if blob_writer.is_none() {
-                            let blob_file_num = self.next_file_number;
-                            self.next_file_number += 1;
-                            let bw = self.run_or_poison(BlobFileWriter::create(
-                                &self.dir,
-                                blob_file_num,
-                                cf_id,
-                            ))?;
-                            blob_writer = Some(bw);
-                        }
-                        let bw = blob_writer.as_mut().unwrap();
-                        let bnum = bw.file_number();
-                        let (val_off, val_sz) = match bw.add_blob(&ik.user_key, &val) {
-                            Ok(pos) => pos,
-                            Err(err) => {
-                                self.poison_writes(&err);
-                                return Err(err);
-                            }
-                        };
-                        let idx_val =
-                            blob::encode_blob_index(bnum, val_off, val_sz, CompressionType::None);
-                        sst_entries.push((
-                            InternalKey::new(ik.user_key, ik.seqno, ValueType::BlobIndex),
-                            idx_val,
-                        ));
-                    } else {
-                        sst_entries.push((ik, val));
-                    }
-                }
-            }
-        }
-
-        if let Some(bw) = blob_writer {
-            let sync = self.sync_on_flush;
-            let stats = self.run_or_poison(bw.finish_with_sync(sync))?;
-            finished_blobs.push(stats);
-        }
-        let oldest_blob = finished_blobs
-            .iter()
-            .map(|s| s.file_number)
-            .min()
-            .unwrap_or(0);
-
-        let sst_num = self.next_file_number;
-        self.next_file_number += 1;
-        let built = self.run_or_poison(sst_writer::write_sst_with_sync(
+        let write_res = write_memtable_files(
             &self.dir,
-            sst_num,
+            &mut self.next_file_number,
+            self.blob_file_size,
+            self.sync_on_flush,
             cf_id,
             cf_name,
-            &sst_entries,
+            epoch,
+            mem_entries,
             &mem_rdels,
-            oldest_blob,
-            self.sync_on_flush,
-        ))?;
+        );
+        let FlushedMemtable {
+            sst_meta,
+            finished_blobs,
+        } = self.run_or_poison(write_res)?;
+        let sst_num = sst_meta.number;
+
+        // Flush and (when `sync_on_flush` is enabled) sync the outgoing WAL and any other
+        // still-live unsynced WALs BEFORE creating the replacement WAL file or committing
+        // MANIFEST, so every older WAL is whole on disk before any newer WAL exists.
+        if let Some(w) = self.wal_writer.as_mut() {
+            if let Err(err) = w.flush() {
+                self.poison_writes(&err);
+                return Err(err);
+            }
+            if self.sync_on_flush {
+                if let Err(err) = w.get_ref().get_ref().sync_data().map_err(Error::from) {
+                    self.poison_writes(&err);
+                    return Err(err);
+                }
+                self.unsynced_live_wals.remove(&self.active_wal_number);
+            }
+        }
+        if self.sync_on_flush {
+            let prior_wals: Vec<u64> = self.unsynced_live_wals.iter().copied().collect();
+            for wal_num in prior_wals {
+                let wal_path = self.dir.join(format!("{wal_num:06}.log"));
+                let sync_res = OpenOptions::new()
+                    .write(true)
+                    .open(&wal_path)
+                    .and_then(|f| fs_ops::sync_data(&f, &wal_path, IoTarget::Wal))
+                    .map_err(Error::from);
+                if let Err(err) = sync_res {
+                    self.poison_writes(&err);
+                    return Err(err);
+                }
+                self.unsynced_live_wals.remove(&wal_num);
+            }
+        }
 
         // Create the replacement WAL file before syncing directory entries, but do not
         // install it into `self.wal_writer` until the MANIFEST edit is durably published.
@@ -781,18 +936,6 @@ impl Db {
 
         // Open the newly written SST before publishing its MANIFEST edit.
         let reader = SstReader::open(&self.dir.join(format!("{sst_num:06}.sst")))?;
-
-        let sst_meta = SstFileMeta {
-            number: built.file_number,
-            level: 0,
-            file_size: built.file_size,
-            smallest: built.smallest,
-            largest: built.largest,
-            smallest_seqno: built.smallest_seqno,
-            largest_seqno: built.largest_seqno,
-            oldest_blob_file_number: built.oldest_blob_file_number,
-            epoch_number: epoch,
-        };
 
         let mut edit = VersionEditBuilder {
             column_family: cf_id,
@@ -835,14 +978,6 @@ impl Db {
             self.sync_on_flush,
         );
         self.run_or_poison(manifest_res)?;
-
-        // Flush any buffered bytes in the outgoing WAL before replacing the writer.
-        if let Some(w) = self.wal_writer.as_mut()
-            && let Err(err) = w.flush()
-        {
-            self.poison_writes(&err);
-            return Err(err);
-        }
 
         // Install the replacement WAL and update in-memory state only after MANIFEST commit.
         self.wal_writer = Some(LogWriter::new(
@@ -1796,6 +1931,100 @@ impl Db {
             epoch_number: epoch,
         })
     }
+}
+
+struct FlushedMemtable {
+    sst_meta: SstFileMeta,
+    finished_blobs: Vec<blob::BlobFileStats>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_memtable_files(
+    dir: &Path,
+    next_file_number: &mut u64,
+    blob_file_size: u64,
+    sync: bool,
+    cf_id: u32,
+    cf_name: &str,
+    epoch: u64,
+    mem_entries: Vec<(InternalKey, MemValue)>,
+    mem_rdels: &[RangeTombstone],
+) -> Result<FlushedMemtable> {
+    let mut blob_writer: Option<BlobFileWriter> = None;
+    let mut finished_blobs = Vec::new();
+    let mut sst_entries: Vec<(InternalKey, Vec<u8>)> = Vec::with_capacity(mem_entries.len());
+
+    for (ik, mv) in mem_entries {
+        match mv {
+            MemValue::Deletion => {
+                sst_entries.push((ik, Vec::new()));
+            }
+            MemValue::Value(val) => {
+                if val.len() >= MIN_BLOB_SIZE {
+                    if let Some(bw) = blob_writer.as_ref()
+                        && bw.current_bytes() >= blob_file_size
+                    {
+                        let stats = blob_writer.take().unwrap().finish_with_sync(sync)?;
+                        finished_blobs.push(stats);
+                    }
+                    if blob_writer.is_none() {
+                        let blob_file_num = *next_file_number;
+                        *next_file_number += 1;
+                        let bw = BlobFileWriter::create(dir, blob_file_num, cf_id)?;
+                        blob_writer = Some(bw);
+                    }
+                    let bw = blob_writer.as_mut().unwrap();
+                    let bnum = bw.file_number();
+                    let (val_off, val_sz) = bw.add_blob(&ik.user_key, &val)?;
+                    let idx_val =
+                        blob::encode_blob_index(bnum, val_off, val_sz, CompressionType::None);
+                    sst_entries.push((
+                        InternalKey::new(ik.user_key, ik.seqno, ValueType::BlobIndex),
+                        idx_val,
+                    ));
+                } else {
+                    sst_entries.push((ik, val));
+                }
+            }
+        }
+    }
+
+    if let Some(bw) = blob_writer {
+        finished_blobs.push(bw.finish_with_sync(sync)?);
+    }
+    let oldest_blob = finished_blobs
+        .iter()
+        .map(|s| s.file_number)
+        .min()
+        .unwrap_or(0);
+
+    let sst_num = *next_file_number;
+    *next_file_number += 1;
+    let built = sst_writer::write_sst_with_sync(
+        dir,
+        sst_num,
+        cf_id,
+        cf_name,
+        &sst_entries,
+        mem_rdels,
+        oldest_blob,
+        sync,
+    )?;
+
+    Ok(FlushedMemtable {
+        sst_meta: SstFileMeta {
+            number: built.file_number,
+            level: 0,
+            file_size: built.file_size,
+            smallest: built.smallest,
+            largest: built.largest,
+            smallest_seqno: built.smallest_seqno,
+            largest_seqno: built.largest_seqno,
+            oldest_blob_file_number: built.oldest_blob_file_number,
+            epoch_number: epoch,
+        },
+        finished_blobs,
+    })
 }
 
 fn cleanup_orphan_files(

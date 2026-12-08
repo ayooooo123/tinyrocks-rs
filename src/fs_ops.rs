@@ -208,34 +208,8 @@ impl Write for HookedFile {
     }
 }
 
-#[cfg(unix)]
-fn is_unsupported_dir_sync_error(err: &io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-    ) {
-        return true;
-    }
-    // Check raw OS errnos explicitly because Rust 1.90 maps Darwin ENOTSUP (45) and
-    // ENOTTY (25) to ErrorKind::Uncategorized.
-    #[cfg(target_vendor = "apple")]
-    const UNSUPPORTED_DIR_ERRNOS: &[i32] = &[
-        22,  // EINVAL
-        25,  // ENOTTY (e.g. AppleVirtIOFS)
-        45,  // ENOTSUP (e.g. SMB mounts on Darwin)
-        102, // EOPNOTSUPP
-    ];
-    #[cfg(not(target_vendor = "apple"))]
-    const UNSUPPORTED_DIR_ERRNOS: &[i32] = &[
-        22, // EINVAL
-        25, // ENOTTY
-    ];
-    err.raw_os_error()
-        .is_some_and(|code| UNSUPPORTED_DIR_ERRNOS.contains(&code))
-}
-
 #[cfg(target_vendor = "apple")]
-fn fsync_fd(file: &File, ignore_unsupported_dir: bool) -> io::Result<()> {
+fn fsync_fd(file: &File, ignore_einval: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
     unsafe extern "C" {
@@ -251,7 +225,7 @@ fn fsync_fd(file: &File, ignore_unsupported_dir: bool) -> io::Result<()> {
         if err.kind() == io::ErrorKind::Interrupted {
             continue;
         }
-        if ignore_unsupported_dir && is_unsupported_dir_sync_error(&err) {
+        if ignore_einval && err.kind() == io::ErrorKind::InvalidInput {
             return Ok(());
         }
         return Err(err);
@@ -271,10 +245,8 @@ pub(crate) fn sync_data(file: &File, path: &Path, target: IoTarget) -> io::Resul
     let _ = (path, target);
     #[cfg(target_vendor = "apple")]
     {
-        // Rust's std `File::sync_data` on Apple only calls `F_FULLFSYNC`. Like LevelDB's
-        // `SyncFd`, fall back to `fsync(2)` on any error so filesystems that return
-        // `ENOTSUP`, `ENOTTY`, or `EINVAL` for `F_FULLFSYNC` still sync without swallowing
-        // genuine `fsync(2)` I/O failures.
+        // Rust's std `File::sync_data` on Apple only calls `F_FULLFSYNC`. Match LevelDB's
+        // `SyncFd`: on any `F_FULLFSYNC` error, retry plain `fsync(2)` and return its result.
         match file.sync_data() {
             Ok(()) => Ok(()),
             Err(_) => fsync_fd(file, false),
@@ -297,6 +269,8 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     }
     #[cfg(target_vendor = "apple")]
     {
+        // Match LevelDB's `SyncFd`: try `F_FULLFSYNC` via `sync_all`, retry plain `fsync(2)`
+        // on any error, and ignore only `EINVAL` from that plain `fsync`.
         let d = File::open(dir)?;
         match d.sync_all() {
             Ok(()) => Ok(()),
@@ -308,7 +282,7 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
         let d = File::open(dir)?;
         match d.sync_all() {
             Ok(()) => Ok(()),
-            Err(err) if is_unsupported_dir_sync_error(&err) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
             Err(err) => Err(err),
         }
     }
@@ -365,33 +339,4 @@ pub(crate) fn remove_file(path: &Path, target: IoTarget) -> io::Result<()> {
     #[cfg(not(any(test, feature = "fault-injection")))]
     let _ = target;
     std::fs::remove_file(path)
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::is_unsupported_dir_sync_error;
-    use std::io;
-
-    #[test]
-    fn unsupported_dir_sync_errno_classification() {
-        assert!(is_unsupported_dir_sync_error(
-            &io::Error::from_raw_os_error(22)
-        )); // EINVAL
-        assert!(is_unsupported_dir_sync_error(
-            &io::Error::from_raw_os_error(25)
-        )); // ENOTTY
-        assert!(is_unsupported_dir_sync_error(&io::Error::from(
-            io::ErrorKind::Unsupported
-        )));
-        #[cfg(target_vendor = "apple")]
-        assert!(is_unsupported_dir_sync_error(
-            &io::Error::from_raw_os_error(45)
-        )); // Darwin ENOTSUP
-        assert!(!is_unsupported_dir_sync_error(
-            &io::Error::from_raw_os_error(5)
-        )); // EIO must surface
-        assert!(!is_unsupported_dir_sync_error(&io::Error::from(
-            io::ErrorKind::PermissionDenied
-        )));
-    }
 }

@@ -31,35 +31,54 @@ pub fn read_records(data: &[u8], allow_truncated_tail: bool) -> Result<Vec<Vec<u
     Ok(read_records_with_valid_len(data, allow_truncated_tail)?.0)
 }
 
+pub(crate) struct LogScanResult {
+    pub records: Vec<Vec<u8>>,
+    pub valid_len: usize,
+    pub fault: Option<Error>,
+}
+
 /// Like [`read_records`], also returning the byte offset immediately after the last
 /// complete valid logical record (used to truncate a crash-corrupted MANIFEST tail).
 pub fn read_records_with_valid_len(
     data: &[u8],
     allow_truncated_tail: bool,
 ) -> Result<(Vec<Vec<u8>>, usize)> {
+    let scan = read_records_until_fault(data, allow_truncated_tail);
+    if let Some(err) = scan.fault {
+        return Err(err);
+    }
+    Ok((scan.records, scan.valid_len))
+}
+
+/// Scans all complete valid logical records up to EOF or the first corruption/unsupported
+/// record, returning the recovered prefix alongside any stopping fault (used by WAL
+/// point-in-time recovery).
+pub(crate) fn read_records_until_fault(data: &[u8], allow_truncated_tail: bool) -> LogScanResult {
     let mut records = Vec::new();
     let mut offset = 0usize;
     let mut valid_len = 0usize;
     let mut in_fragment = false;
     let mut scratch = Vec::new();
+    let mut fault: Option<Error> = None;
 
     while offset < data.len() {
         let block_rem = BLOCK_SIZE - (offset % BLOCK_SIZE);
         if block_rem < HEADER_SIZE {
             let pad_end = (offset + block_rem).min(data.len());
             if data[offset..pad_end].iter().any(|&b| b != 0) {
-                return Err(Error::Corruption(format!(
+                fault = Some(Error::Corruption(format!(
                     "log: non-zero block trailer padding at offset {offset}"
                 )));
+                break;
             }
             offset += block_rem;
             continue;
         }
         if offset + HEADER_SIZE > data.len() {
-            if allow_truncated_tail {
-                break;
+            if !allow_truncated_tail {
+                fault = Some(Error::Corruption("log: truncated record header".into()));
             }
-            return Err(Error::Corruption("log: truncated record header".into()));
+            break;
         }
 
         let stored_crc = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
@@ -70,17 +89,18 @@ pub fn read_records_with_valid_len(
         if rec_type == RECORD_ZERO && stored_crc == 0 && len == 0 {
             let block_end = (offset + block_rem).min(data.len());
             if data[offset..block_end].iter().any(|&b| b != 0) {
-                return Err(Error::Corruption(format!(
+                fault = Some(Error::Corruption(format!(
                     "log: non-zero bytes after zero record at offset {offset}"
                 )));
+                break;
             }
             if in_fragment {
-                if allow_truncated_tail && data[offset..].iter().all(|&b| b == 0) {
-                    break;
+                if !allow_truncated_tail || data[offset..].iter().any(|&b| b != 0) {
+                    fault = Some(Error::Corruption(
+                        "log: zero record inside fragmented record".into(),
+                    ));
                 }
-                return Err(Error::Corruption(
-                    "log: zero record inside fragmented record".into(),
-                ));
+                break;
             }
             offset += block_rem;
             continue;
@@ -102,25 +122,26 @@ pub fn read_records_with_valid_len(
         };
 
         if offset + hdr_len > data.len() {
-            if allow_truncated_tail {
-                break;
+            if !allow_truncated_tail {
+                fault = Some(Error::Corruption("log: truncated recyclable header".into()));
             }
-            return Err(Error::Corruption("log: truncated recyclable header".into()));
+            break;
         }
 
         if hdr_len + len > block_rem {
-            return Err(Error::Corruption(format!(
+            fault = Some(Error::Corruption(format!(
                 "log: record length {len} exceeds block bounds at offset {offset}"
             )));
+            break;
         }
 
         if offset + hdr_len + len > data.len() {
-            if allow_truncated_tail {
-                break;
+            if !allow_truncated_tail {
+                fault = Some(Error::Corruption(format!(
+                    "log: record length {len} exceeds file bounds at offset {offset}"
+                )));
             }
-            return Err(Error::Corruption(format!(
-                "log: record length {len} exceeds file bounds at offset {offset}"
-            )));
+            break;
         }
 
         let payload = &data[offset + hdr_len..offset + hdr_len + len];
@@ -128,9 +149,10 @@ pub fn read_records_with_valid_len(
         let crc_input = &data[offset + 6..offset + hdr_len + len];
         let computed = mask_crc(crc32c::crc32c(crc_input));
         if computed != stored_crc {
-            return Err(Error::Corruption(format!(
+            fault = Some(Error::Corruption(format!(
                 "log: crc mismatch at offset {offset} (stored {stored_crc:#x}, computed {computed:#x})"
             )));
+            break;
         }
 
         offset += hdr_len + len;
@@ -150,18 +172,20 @@ pub fn read_records_with_valid_len(
         match rec_type {
             RECORD_FULL | RECORD_RECYCLABLE_FULL => {
                 if in_fragment {
-                    return Err(Error::Corruption(
+                    fault = Some(Error::Corruption(
                         "log: unexpected full record inside fragment".into(),
                     ));
+                    break;
                 }
                 records.push(payload.to_vec());
                 valid_len = offset;
             }
             RECORD_FIRST | RECORD_RECYCLABLE_FIRST => {
                 if in_fragment {
-                    return Err(Error::Corruption(
+                    fault = Some(Error::Corruption(
                         "log: unexpected first record inside fragment".into(),
                     ));
+                    break;
                 }
                 scratch.clear();
                 scratch.extend_from_slice(payload);
@@ -169,13 +193,15 @@ pub fn read_records_with_valid_len(
             }
             RECORD_MIDDLE | RECORD_RECYCLABLE_MIDDLE => {
                 if !in_fragment {
-                    return Err(Error::Corruption("log: middle record without first".into()));
+                    fault = Some(Error::Corruption("log: middle record without first".into()));
+                    break;
                 }
                 scratch.extend_from_slice(payload);
             }
             RECORD_LAST | RECORD_RECYCLABLE_LAST => {
                 if !in_fragment {
-                    return Err(Error::Corruption("log: last record without first".into()));
+                    fault = Some(Error::Corruption("log: last record without first".into()));
+                    break;
                 }
                 scratch.extend_from_slice(payload);
                 records.push(std::mem::take(&mut scratch));
@@ -183,20 +209,25 @@ pub fn read_records_with_valid_len(
                 valid_len = offset;
             }
             other => {
-                return Err(Error::Unsupported(format!(
+                fault = Some(Error::Unsupported(format!(
                     "log: unsupported record type {other}"
                 )));
+                break;
             }
         }
     }
 
-    if in_fragment && !allow_truncated_tail {
-        return Err(Error::Corruption(
+    if fault.is_none() && in_fragment && !allow_truncated_tail {
+        fault = Some(Error::Corruption(
             "log: truncated fragmented record at EOF".into(),
         ));
     }
 
-    Ok((records, valid_len))
+    LogScanResult {
+        records,
+        valid_len,
+        fault,
+    }
 }
 
 /// Appends 32 KiB block-framed RocksDB log records (`FULL` / `FIRST` / `MIDDLE` / `LAST`).
