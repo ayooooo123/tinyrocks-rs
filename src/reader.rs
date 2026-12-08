@@ -1041,7 +1041,13 @@ impl Db {
             let non_empty_levels = cf.levels.iter().filter(|l| !l.is_empty()).count();
             let live_blob = cf.live_blob_file_size();
             let garb_blob = cf.live_blob_file_garbage_size();
-            let needs_blob_gc = garb_blob > 0 && garb_blob >= live_blob.div_ceil(4);
+            let has_heavy_garbage_file = cf.blob_files.values().any(|b| {
+                b.garbage_blob_count > 0
+                    && b.garbage_blob_count < b.total_blob_count
+                    && b.garbage_blob_bytes.saturating_mul(2) >= b.total_blob_bytes
+            });
+            let needs_blob_gc =
+                (garb_blob > 0 && garb_blob >= live_blob.div_ceil(4)) || has_heavy_garbage_file;
             if l0_empty && non_empty_levels <= 1 && cf.all_range_dels.is_empty() && !needs_blob_gc {
                 return Ok(());
             }
@@ -1136,13 +1142,17 @@ impl Db {
                     }
                 })
                 .sum();
-            if projected_live > 0 && projected_garb.saturating_mul(4) >= projected_live {
-                for b in cf.blob_files.values() {
-                    let add_g = dead_blobs.get(&b.number).map_or(0, |x| x.0);
-                    let total_g = b.garbage_blob_count.saturating_add(add_g);
-                    if total_g > 0 && total_g < b.total_blob_count {
-                        relocate_set.insert(b.number);
-                    }
+            let global_gc =
+                projected_live > 0 && projected_garb.saturating_mul(4) >= projected_live;
+            for b in cf.blob_files.values() {
+                let (ag_c, ag_b) = dead_blobs.get(&b.number).copied().unwrap_or((0, 0));
+                let total_g_count = b.garbage_blob_count.saturating_add(ag_c);
+                let total_g_bytes = b.garbage_blob_bytes.saturating_add(ag_b);
+                if total_g_count == 0 || total_g_count >= b.total_blob_count {
+                    continue;
+                }
+                if global_gc || total_g_bytes.saturating_mul(2) >= b.total_blob_bytes {
+                    relocate_set.insert(b.number);
                 }
             }
         }
@@ -1769,5 +1779,53 @@ mod tests {
 
         drop(db);
         Db::open_rw(dir.path(), &["default"]).expect("reopen after drop");
+    }
+
+    #[test]
+    fn per_file_blob_gc_reclaims_pinned_dead_blob_below_global_threshold() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = Db::open_rw(dir.path(), &["default"]).expect("open");
+        let cf_id = db.cf_id("default").expect("cf_id");
+
+        // Flush 1: one large 200 KiB "video" blob + one 4 KiB "bitfield" survivor in the same .blob file.
+        let mut batch = WriteBatch::default();
+        batch.put_cf(cf_id, b"vid/0", &vec![0xABu8; 200 * 1024]);
+        batch.put_cf(cf_id, b"bitfield/0", &vec![0xCDu8; 4096]);
+        db.write_batch(&batch, false).expect("write flush 1");
+        db.flush_cf("default").expect("flush 1");
+
+        // Flush 2..7: 6x 200 KiB live .blob files (1.2 MiB total live) so deleting vid/0
+        // creates only ~14% global garbage (well below the 25% global threshold), while
+        // blob file 1 itself is ~98% dead (pinned only by the 4 KiB bitfield survivor).
+        for i in 1..=6u8 {
+            let mut b = WriteBatch::default();
+            b.put_cf(cf_id, format!("keep/{i}").as_bytes(), &vec![i; 200 * 1024]);
+            db.write_batch(&b, false).expect("write keep");
+            db.flush_cf("default").expect("flush keep");
+        }
+
+        // Delete only the 200 KiB video block from flush 1, leaving bitfield/0 alive.
+        let mut del = WriteBatch::default();
+        del.delete_range_cf(cf_id, b"vid/0", b"vid/1");
+        db.write_batch(&del, false).expect("delete range");
+
+        // Routine compaction (`relocate_blobs = false`) must still relocate blob file 1
+        // because its own per-file garbage is >= 50%.
+        db.compact_cf("default", false).expect("compact");
+
+        let garb = db.live_blob_file_garbage_size("default").expect("garb");
+        assert_eq!(
+            garb, 0,
+            "pinned 98%-dead blob file must be relocated and reclaimed"
+        );
+        assert_eq!(
+            db.get_cf("default", b"bitfield/0").expect("get bitfield"),
+            Some(vec![0xCDu8; 4096])
+        );
+        assert_eq!(db.get_cf("default", b"vid/0").expect("get deleted"), None);
+        assert_eq!(
+            db.get_cf("default", b"keep/6").expect("get keep"),
+            Some(vec![6u8; 200 * 1024])
+        );
     }
 }
