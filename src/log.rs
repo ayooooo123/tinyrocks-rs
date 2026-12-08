@@ -46,6 +46,12 @@ pub fn read_records_with_valid_len(
     while offset < data.len() {
         let block_rem = BLOCK_SIZE - (offset % BLOCK_SIZE);
         if block_rem < HEADER_SIZE {
+            let pad_end = (offset + block_rem).min(data.len());
+            if data[offset..pad_end].iter().any(|&b| b != 0) {
+                return Err(Error::Corruption(format!(
+                    "log: non-zero block trailer padding at offset {offset}"
+                )));
+            }
             offset += block_rem;
             continue;
         }
@@ -62,8 +68,14 @@ pub fn read_records_with_valid_len(
 
         // Preallocated zeroed tail in a recycled/preallocated log block.
         if rec_type == RECORD_ZERO && stored_crc == 0 && len == 0 {
+            let block_end = (offset + block_rem).min(data.len());
+            if data[offset..block_end].iter().any(|&b| b != 0) {
+                return Err(Error::Corruption(format!(
+                    "log: non-zero bytes after zero record at offset {offset}"
+                )));
+            }
             if in_fragment {
-                if allow_truncated_tail {
+                if allow_truncated_tail && data[offset..].iter().all(|&b| b == 0) {
                     break;
                 }
                 return Err(Error::Corruption(
@@ -89,12 +101,25 @@ pub fn read_records_with_valid_len(
             HEADER_SIZE
         };
 
-        if hdr_len + len > block_rem || offset + hdr_len + len > data.len() {
+        if offset + hdr_len > data.len() {
             if allow_truncated_tail {
                 break;
             }
+            return Err(Error::Corruption("log: truncated recyclable header".into()));
+        }
+
+        if hdr_len + len > block_rem {
             return Err(Error::Corruption(format!(
-                "log: record length {len} exceeds block/file bounds at offset {offset}"
+                "log: record length {len} exceeds block bounds at offset {offset}"
+            )));
+        }
+
+        if offset + hdr_len + len > data.len() {
+            if allow_truncated_tail && !contains_trailing_valid_record(data, offset + 1) {
+                break;
+            }
+            return Err(Error::Corruption(format!(
+                "log: record length {len} exceeds file bounds at offset {offset}"
             )));
         }
 
@@ -103,9 +128,6 @@ pub fn read_records_with_valid_len(
         let crc_input = &data[offset + 6..offset + hdr_len + len];
         let computed = mask_crc(crc32c::crc32c(crc_input));
         if computed != stored_crc {
-            if allow_truncated_tail {
-                break;
-            }
             return Err(Error::Corruption(format!(
                 "log: crc mismatch at offset {offset} (stored {stored_crc:#x}, computed {computed:#x})"
             )));
@@ -168,7 +190,83 @@ pub fn read_records_with_valid_len(
         }
     }
 
+    if in_fragment && !allow_truncated_tail {
+        return Err(Error::Corruption(
+            "log: truncated fragmented record at EOF".into(),
+        ));
+    }
+
     Ok((records, valid_len))
+}
+
+/// Checks whether a valid CRC-checked framed record chains cleanly to EOF after a
+/// corrupted/torn header whose declared length extends past `data.len()`.
+fn contains_trailing_valid_record(data: &[u8], start_offset: usize) -> bool {
+    let limit = data.len().saturating_sub(HEADER_SIZE);
+    for p in start_offset..=limit {
+        if valid_record_chain_to_eof(data, p) {
+            return true;
+        }
+    }
+    false
+}
+
+fn valid_record_chain_to_eof(data: &[u8], mut offset: usize) -> bool {
+    let mut saw_record = false;
+    while offset < data.len() {
+        let block_rem = BLOCK_SIZE - (offset % BLOCK_SIZE);
+        if block_rem < HEADER_SIZE {
+            let pad_end = (offset + block_rem).min(data.len());
+            if data[offset..pad_end].iter().any(|&b| b != 0) {
+                return false;
+            }
+            offset += block_rem;
+            continue;
+        }
+        if offset + HEADER_SIZE > data.len() {
+            return false;
+        }
+        let stored_crc = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+        let len = u16::from_le_bytes(data[offset + 4..offset + 6].try_into().unwrap()) as usize;
+        let rec_type = data[offset + 6];
+        if rec_type == RECORD_ZERO && stored_crc == 0 && len == 0 {
+            let block_end = (offset + block_rem).min(data.len());
+            if data[offset..block_end].iter().any(|&b| b != 0) {
+                return false;
+            }
+            offset += block_rem;
+            continue;
+        }
+        let is_recyclable = matches!(
+            rec_type,
+            RECORD_RECYCLABLE_FULL
+                | RECORD_RECYCLABLE_FIRST
+                | RECORD_RECYCLABLE_MIDDLE
+                | RECORD_RECYCLABLE_LAST
+        );
+        let is_data = matches!(
+            rec_type,
+            RECORD_FULL | RECORD_FIRST | RECORD_MIDDLE | RECORD_LAST
+        ) || is_recyclable;
+        if !is_data || len == 0 {
+            return false;
+        }
+        let hdr_len = if is_recyclable {
+            RECYCLABLE_HEADER_SIZE
+        } else {
+            HEADER_SIZE
+        };
+        if hdr_len + len > block_rem || offset + hdr_len + len > data.len() {
+            return false;
+        }
+        let computed = mask_crc(crc32c::crc32c(&data[offset + 6..offset + hdr_len + len]));
+        if computed != stored_crc {
+            return false;
+        }
+        saw_record = true;
+        offset += hdr_len + len;
+    }
+    saw_record
 }
 
 /// Appends 32 KiB block-framed RocksDB log records (`FULL` / `FIRST` / `MIDDLE` / `LAST`).
@@ -231,6 +329,14 @@ impl<W: Write> LogWriter<W> {
     pub fn flush(&mut self) -> Result<()> {
         self.writer.flush()?;
         Ok(())
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.writer
+    }
+
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.writer
     }
 
     pub fn into_inner(self) -> W {

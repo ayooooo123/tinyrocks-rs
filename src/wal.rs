@@ -84,13 +84,29 @@ pub struct MemTable {
 }
 
 /// Replays one WAL file into `memtable`, keeping only ops targeting `target_cf`.
+///
+/// Tolerates a physically truncated trailing record at EOF.
 pub fn replay_wal_file(
     data: &[u8],
     target_cf: u32,
     memtable: &mut MemTable,
     max_seqno: &mut u64,
 ) -> Result<()> {
-    let records = log::read_records(data, true)?;
+    replay_wal_file_with_tail_tolerance(data, target_cf, memtable, max_seqno, true)
+}
+
+/// Replays one WAL file into `memtable`, keeping only ops targeting `target_cf`.
+///
+/// Only the newest active WAL file should pass `allow_truncated_tail = true`; older
+/// rotated WAL files must pass `false` so any truncation surfaces as corruption.
+pub fn replay_wal_file_with_tail_tolerance(
+    data: &[u8],
+    target_cf: u32,
+    memtable: &mut MemTable,
+    max_seqno: &mut u64,
+    allow_truncated_tail: bool,
+) -> Result<()> {
+    let records = log::read_records(data, allow_truncated_tail)?;
     for rec in records {
         if rec.len() < WRITE_BATCH_HEADER_SIZE {
             return Err(Error::Corruption(

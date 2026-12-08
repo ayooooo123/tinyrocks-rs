@@ -140,10 +140,12 @@ fn put_custom_varint(dst: &mut Vec<u8>, tag: u32, val: u64) {
     put_length_prefixed_slice(dst, &tmp);
 }
 
-/// Best-effort directory fsync so newly created/renamed SST, blob, and CURRENT entries
-/// survive sudden power loss.
-pub fn sync_dir(dir: &Path) {
-    let _ = fs_ops::sync_dir(dir);
+/// Syncs directory entries for `dir` so newly created/renamed SST, blob, WAL, and
+/// `CURRENT` entries survive power loss. Surfaces open and sync errors (ignoring only
+/// `EINVAL` on filesystems that do not support directory `fsync`).
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    fs_ops::sync_dir(dir)?;
+    Ok(())
 }
 
 /// Appends one or more `VersionEditBuilder` records to the active `MANIFEST-*` and syncs it.
@@ -157,6 +159,10 @@ pub fn append_edits(
 
 /// Same as [`append_edits`], with caller-controlled fsync (`sync = false` writes
 /// through the OS page cache without `F_FULLFSYNC` on routine cache flushes).
+///
+/// Encodes all edits in memory before writing; on any write or sync failure, rolls back
+/// the manifest to its pre-append length and syncs it so a torn record is never left
+/// ahead of future appends.
 pub fn append_edits_with_sync(
     db_dir: &Path,
     manifest_name: &str,
@@ -165,17 +171,34 @@ pub fn append_edits_with_sync(
 ) -> Result<()> {
     let path = db_dir.join(manifest_name);
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
-    let initial_len = file.metadata()?.len() as usize;
-    let hooked = HookedFile::new(file, &path, IoTarget::Manifest);
-    let mut lw = LogWriter::new(hooked, initial_len);
-    for edit in edits {
-        lw.add_record(&edit.encode())?;
+    let initial_len = file.metadata()?.len();
+
+    let mut encoded = Vec::new();
+    {
+        let mut lw = LogWriter::new(&mut encoded, initial_len as usize);
+        for edit in edits {
+            lw.add_record(&edit.encode())?;
+        }
+        lw.flush()?;
     }
-    lw.flush()?;
-    let file = lw.into_inner();
-    if sync {
-        file.sync_data()?;
-        sync_dir(db_dir);
+
+    let mut hooked = HookedFile::new(file, &path, IoTarget::Manifest);
+    let write_res: Result<()> = (|| {
+        hooked.write_all(&encoded)?;
+        hooked.flush()?;
+        if sync {
+            hooked.sync_data()?;
+            sync_dir(db_dir)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        // Best-effort rollback of any partial/torn bytes before surfacing the original error.
+        if hooked.set_len(initial_len).is_ok() {
+            let _ = hooked.sync_data();
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -230,7 +253,7 @@ pub fn create_new_manifest(db_dir: &Path, cf_names: &[&str]) -> Result<String> {
         f.write_all(b"00000000-0000-4000-8000-000000000001\n")?;
         f.sync_data()?;
     }
-    sync_dir(db_dir);
+    sync_dir(db_dir)?;
 
     Ok(manifest_name)
 }

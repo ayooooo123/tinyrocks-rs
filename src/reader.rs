@@ -127,8 +127,10 @@ pub struct Db {
     next_file_number: u64,
     last_sequence: u64,
     active_wal_number: u64,
+    active_wal_dir_synced: bool,
     live_wals: Vec<u64>,
     wal_writer: Option<LogWriter<BufWriter<HookedFile>>>,
+    write_poisoned: Option<String>,
     cfs: BTreeMap<String, ColumnFamilyEngine>,
     cf_id_to_name: HashMap<u32, String>,
     blob_readers: Mutex<HashMap<u64, Arc<BlobFileReader>>>,
@@ -184,8 +186,10 @@ impl Db {
             next_file_number: 1,
             last_sequence: 0,
             active_wal_number: 0,
+            active_wal_dir_synced: true,
             live_wals: Vec::new(),
             wal_writer: None,
+            write_poisoned: None,
             cfs,
             cf_id_to_name,
             blob_readers: Mutex::new(HashMap::new()),
@@ -213,6 +217,31 @@ impl Db {
     /// (which issues `F_FULLFSYNC` on macOS). Explicit `flush_wal(true)` always syncs.
     pub fn set_sync_on_flush(&mut self, sync: bool) {
         self.sync_on_flush = sync;
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::Unsupported("database is read-only".into()));
+        }
+        if let Some(reason) = &self.write_poisoned {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "database write path poisoned after I/O failure; reopen required: {reason}"
+            ))));
+        }
+        Ok(())
+    }
+
+    fn poison_writes(&mut self, err: &Error) {
+        if self.write_poisoned.is_none() {
+            self.write_poisoned = Some(err.to_string());
+        }
+    }
+
+    fn run_or_poison<T>(&mut self, res: Result<T>) -> Result<T> {
+        if let Err(ref err) = res {
+            self.poison_writes(err);
+        }
+        res
     }
 
     fn open_internal(dir: &Path, requested_cfs: &[&str], read_only: bool) -> Result<Self> {
@@ -251,7 +280,7 @@ impl Db {
                 version.manifest_valid_len as u64,
             )?;
             fs_ops::sync_data(&mf, &mf_path, IoTarget::Manifest)?;
-            manifest_writer::sync_dir(dir);
+            manifest_writer::sync_dir(dir)?;
         }
 
         // Create any missing requested column families in MANIFEST.
@@ -292,6 +321,7 @@ impl Db {
         }
         wal_files.sort_by_key(|(num, _)| *num);
 
+        let newest_wal_num = wal_files.last().map(|(num, _)| *num);
         let mut last_sequence = version.last_sequence;
         let mut next_file_number = version.next_file_number;
         let mut cfs = BTreeMap::new();
@@ -303,7 +333,15 @@ impl Db {
             for (wal_num, wal_path) in &wal_files {
                 if *wal_num >= cf_state.log_number {
                     let bytes = std::fs::read(wal_path)?;
-                    wal::replay_wal_file(&bytes, cf_state.id, &mut memtable, &mut last_sequence)?;
+                    // Only the newest WAL can have a physically truncated tail from an active write.
+                    let allow_tail = Some(*wal_num) == newest_wal_num;
+                    wal::replay_wal_file_with_tail_tolerance(
+                        &bytes,
+                        cf_state.id,
+                        &mut memtable,
+                        &mut last_sequence,
+                        allow_tail,
+                    )?;
                 }
                 if *wal_num >= next_file_number {
                     next_file_number = *wal_num + 1;
@@ -372,6 +410,7 @@ impl Db {
                 &wal_path,
                 IoTarget::Wal,
             );
+            manifest_writer::sync_dir(dir)?;
             cleanup_orphan_files(dir, &cfs, wal_num);
             let min_cf_log = cfs.values().map(|c| c.log_number).min().unwrap_or(0);
             let mut live: Vec<u64> = wal_files
@@ -399,8 +438,10 @@ impl Db {
             next_file_number,
             last_sequence,
             active_wal_number,
+            active_wal_dir_synced: true,
             live_wals,
             wal_writer,
+            write_poisoned: None,
             cfs,
             cf_id_to_name,
             blob_readers: Mutex::new(HashMap::new()),
@@ -464,19 +505,24 @@ impl Db {
     }
 
     pub fn write_batch(&mut self, batch: &WriteBatch, disable_wal: bool) -> Result<()> {
-        if self.read_only {
-            return Err(Error::Unsupported("database is read-only".into()));
-        }
+        self.check_writable()?;
         if batch.is_empty() {
             return Ok(());
         }
 
         let first_seq = self.last_sequence + 1;
-        if !disable_wal {
+        if !disable_wal && !self.memory {
+            let Some(w) = self.wal_writer.as_mut() else {
+                let err = Error::Io(std::io::Error::other(
+                    "WAL writer missing on writable disk database",
+                ));
+                self.poison_writes(&err);
+                return Err(err);
+            };
             let encoded = wal::encode_write_batch(first_seq, &batch.ops);
-            if let Some(w) = self.wal_writer.as_mut() {
-                w.add_record(&encoded)?;
-                w.flush()?;
+            if let Err(err) = w.add_record(&encoded).and_then(|()| w.flush()) {
+                self.poison_writes(&err);
+                return Err(err);
             }
         }
 
@@ -539,21 +585,30 @@ impl Db {
         if self.read_only || self.memory {
             return Ok(());
         }
-        if let Some(w) = self.wal_writer.take() {
-            let mut w = w;
-            w.flush()?;
-            let file = w
-                .into_inner()
-                .into_inner()
-                .map_err(|e| Error::Io(e.into_error()))?;
-            if sync {
-                file.sync_data()?;
-            }
-            let len = file.metadata()?.len() as usize;
-            self.wal_writer = Some(LogWriter::new(
-                BufWriter::with_capacity(WAL_BUF_BYTES, file),
-                len,
+        self.check_writable()?;
+        let Some(w) = self.wal_writer.as_mut() else {
+            let err = Error::Io(std::io::Error::other(
+                "WAL writer missing on writable disk database",
             ));
+            self.poison_writes(&err);
+            return Err(err);
+        };
+        if let Err(err) = w.flush() {
+            self.poison_writes(&err);
+            return Err(err);
+        }
+        if sync {
+            if let Err(err) = w.get_ref().get_ref().sync_data().map_err(Error::from) {
+                self.poison_writes(&err);
+                return Err(err);
+            }
+            if !self.active_wal_dir_synced {
+                if let Err(err) = manifest_writer::sync_dir(&self.dir) {
+                    self.poison_writes(&err);
+                    return Err(err);
+                }
+                self.active_wal_dir_synced = true;
+            }
         }
         Ok(())
     }
@@ -561,9 +616,7 @@ impl Db {
     /// Flushes the column family's memtable into a format-v6 L0 SST + integrated `.blob` file,
     /// commits to `MANIFEST`, and rotates the WAL.
     pub fn flush_cf(&mut self, cf_name: &str) -> Result<()> {
-        if self.read_only {
-            return Err(Error::Unsupported("database is read-only".into()));
-        }
+        self.check_writable()?;
         if self.memory {
             return Ok(());
         }
@@ -602,22 +655,31 @@ impl Db {
                         if let Some(bw) = blob_writer.as_ref()
                             && bw.current_bytes() >= self.blob_file_size
                         {
-                            finished_blobs.push(
-                                blob_writer
-                                    .take()
-                                    .unwrap()
-                                    .finish_with_sync(self.sync_on_flush)?,
-                            );
+                            let sync = self.sync_on_flush;
+                            let stats = self.run_or_poison(
+                                blob_writer.take().unwrap().finish_with_sync(sync),
+                            )?;
+                            finished_blobs.push(stats);
                         }
                         if blob_writer.is_none() {
                             let blob_file_num = self.next_file_number;
                             self.next_file_number += 1;
-                            blob_writer =
-                                Some(BlobFileWriter::create(&self.dir, blob_file_num, cf_id)?);
+                            let bw = self.run_or_poison(BlobFileWriter::create(
+                                &self.dir,
+                                blob_file_num,
+                                cf_id,
+                            ))?;
+                            blob_writer = Some(bw);
                         }
                         let bw = blob_writer.as_mut().unwrap();
                         let bnum = bw.file_number();
-                        let (val_off, val_sz) = bw.add_blob(&ik.user_key, &val)?;
+                        let (val_off, val_sz) = match bw.add_blob(&ik.user_key, &val) {
+                            Ok(pos) => pos,
+                            Err(err) => {
+                                self.poison_writes(&err);
+                                return Err(err);
+                            }
+                        };
                         let idx_val =
                             blob::encode_blob_index(bnum, val_off, val_sz, CompressionType::None);
                         sst_entries.push((
@@ -632,7 +694,9 @@ impl Db {
         }
 
         if let Some(bw) = blob_writer {
-            finished_blobs.push(bw.finish_with_sync(self.sync_on_flush)?);
+            let sync = self.sync_on_flush;
+            let stats = self.run_or_poison(bw.finish_with_sync(sync))?;
+            finished_blobs.push(stats);
         }
         let oldest_blob = finished_blobs
             .iter()
@@ -642,7 +706,7 @@ impl Db {
 
         let sst_num = self.next_file_number;
         self.next_file_number += 1;
-        let built = sst_writer::write_sst_with_sync(
+        let built = self.run_or_poison(sst_writer::write_sst_with_sync(
             &self.dir,
             sst_num,
             cf_id,
@@ -651,9 +715,10 @@ impl Db {
             &mem_rdels,
             oldest_blob,
             self.sync_on_flush,
-        )?;
+        ))?;
 
-        // Rotate WAL so RocksDB knows all flushed ops are <= new_wal_num.
+        // Create the replacement WAL file before syncing directory entries, but do not
+        // install it into `self.wal_writer` until the MANIFEST edit is durably published.
         let new_wal_num = self.next_file_number;
         self.next_file_number += 1;
         let new_wal_path = self.dir.join(format!("{new_wal_num:06}.log"));
@@ -666,12 +731,14 @@ impl Db {
             &new_wal_path,
             IoTarget::Wal,
         );
-        self.wal_writer = Some(LogWriter::new(
-            BufWriter::with_capacity(WAL_BUF_BYTES, new_wal_file),
-            0,
-        ));
-        self.active_wal_number = new_wal_num;
-        self.live_wals.push(new_wal_num);
+        // Sync directory entries for the new blob, SST, and WAL files before MANIFEST references them.
+        if self.sync_on_flush {
+            let res = manifest_writer::sync_dir(&self.dir);
+            self.run_or_poison(res)?;
+        }
+
+        // Open the newly written SST before publishing its MANIFEST edit.
+        let reader = SstReader::open(&self.dir.join(format!("{sst_num:06}.sst")))?;
 
         let sst_meta = SstFileMeta {
             number: built.file_number,
@@ -719,15 +786,23 @@ impl Db {
                 ..Default::default()
             });
         }
-        manifest_writer::append_edits_with_sync(
+        let manifest_res = manifest_writer::append_edits_with_sync(
             &self.dir,
             &self.manifest_name,
             &edits,
             self.sync_on_flush,
-        )?;
+        );
+        self.run_or_poison(manifest_res)?;
 
-        // Update in-memory state.
-        let reader = SstReader::open(&self.dir.join(format!("{sst_num:06}.sst")))?;
+        // Install the replacement WAL and update in-memory state only after MANIFEST commit.
+        self.wal_writer = Some(LogWriter::new(
+            BufWriter::with_capacity(WAL_BUF_BYTES, new_wal_file),
+            0,
+        ));
+        self.active_wal_number = new_wal_num;
+        self.active_wal_dir_synced = self.sync_on_flush;
+        self.live_wals.push(new_wal_num);
+
         let cf = self.cfs.get_mut(cf_name).unwrap();
         cf.memtable.entries.clear();
         cf.memtable.range_dels.clear();
@@ -790,6 +865,7 @@ impl Db {
     /// Merges all L0 SSTs with overlapping L1 SSTs into size-bounded, non-overlapping
     /// L1 SSTs without copying live `.blob` files or rewriting unrelated key ranges.
     fn compact_l0_to_l1(&mut self, cf_name: &str) -> Result<()> {
+        self.check_writable()?;
         let (
             cf_id,
             epoch,
@@ -928,38 +1004,48 @@ impl Db {
             )
         };
 
-        let new_sst_metas = self.write_split_l1_ssts(
+        let split_res = self.write_split_l1_ssts(
             cf_id,
             cf_name,
             epoch,
             &final_entries,
             &final_rdels,
             &unselected_l1_starts,
-        )?;
+        );
+        let new_sst_metas = self.run_or_poison(split_res)?;
+
+        if self.sync_on_flush && !new_sst_metas.is_empty() {
+            let res = manifest_writer::sync_dir(&self.dir);
+            self.run_or_poison(res)?;
+        }
+
+        let mut new_opened = Vec::with_capacity(new_sst_metas.len());
+        for meta in &new_sst_metas {
+            let reader = SstReader::open(&self.dir.join(format!("{:06}.sst", meta.number)))?;
+            new_opened.push(OpenedSst {
+                meta: meta.clone(),
+                reader,
+            });
+        }
 
         let mut edit = VersionEditBuilder {
             column_family: cf_id,
             next_file_number: Some(self.next_file_number),
             last_sequence: Some(self.last_sequence),
             deleted_files: deleted_ssts.clone(),
-            new_files: new_sst_metas.clone(),
+            new_files: new_sst_metas,
             ..Default::default()
         };
         for (&bnum, &(gc, gb)) in &dead_blobs {
             edit.blob_garbages.push((bnum, gc, gb));
         }
-        manifest_writer::append_edits_with_sync(
+        let manifest_res = manifest_writer::append_edits_with_sync(
             &self.dir,
             &self.manifest_name,
             &[edit],
             self.sync_on_flush,
-        )?;
-
-        let mut new_opened = Vec::with_capacity(new_sst_metas.len());
-        for meta in new_sst_metas {
-            let reader = SstReader::open(&self.dir.join(format!("{:06}.sst", meta.number)))?;
-            new_opened.push(OpenedSst { meta, reader });
-        }
+        );
+        self.run_or_poison(manifest_res)?;
 
         let dead_blob_files: Vec<u64> = {
             let cf = self.cfs.get_mut(cf_name).unwrap();
@@ -1009,9 +1095,7 @@ impl Db {
     /// accounting BlobDB garbage. When `relocate_blobs` is true (or garbage >= 25% of live
     /// blob bytes), rewrites surviving blobs into a fresh `.blob` file and unlinks obsolete files.
     pub fn compact_cf(&mut self, cf_name: &str, relocate_blobs: bool) -> Result<()> {
-        if self.read_only {
-            return Err(Error::Unsupported("database is read-only".into()));
-        }
+        self.check_writable()?;
         if self.memory {
             let cf = self
                 .cfs
@@ -1197,22 +1281,31 @@ impl Db {
                         if let Some(bw) = new_blob_writer.as_ref()
                             && bw.current_bytes() >= self.blob_file_size
                         {
-                            finished_new_blobs.push(
-                                new_blob_writer
-                                    .take()
-                                    .unwrap()
-                                    .finish_with_sync(self.sync_on_flush)?,
-                            );
+                            let sync = self.sync_on_flush;
+                            let stats = self.run_or_poison(
+                                new_blob_writer.take().unwrap().finish_with_sync(sync),
+                            )?;
+                            finished_new_blobs.push(stats);
                         }
                         if new_blob_writer.is_none() {
                             let new_blob_num = self.next_file_number;
                             self.next_file_number += 1;
-                            new_blob_writer =
-                                Some(BlobFileWriter::create(&self.dir, new_blob_num, cf_id)?);
+                            let bw = self.run_or_poison(BlobFileWriter::create(
+                                &self.dir,
+                                new_blob_num,
+                                cf_id,
+                            ))?;
+                            new_blob_writer = Some(bw);
                         }
                         let bw = new_blob_writer.as_mut().unwrap();
                         let bnum = bw.file_number();
-                        let (new_off, new_sz) = bw.add_blob(&ik.user_key, &val)?;
+                        let (new_off, new_sz) = match bw.add_blob(&ik.user_key, &val) {
+                            Ok(pos) => pos,
+                            Err(err) => {
+                                self.poison_writes(&err);
+                                return Err(err);
+                            }
+                        };
                         let new_idx =
                             blob::encode_blob_index(bnum, new_off, new_sz, CompressionType::None);
                         final_entries.push((ik.clone(), new_idx));
@@ -1234,18 +1327,35 @@ impl Db {
         }
 
         if let Some(bw) = new_blob_writer {
-            finished_new_blobs.push(bw.finish_with_sync(self.sync_on_flush)?);
+            let sync = self.sync_on_flush;
+            let stats = self.run_or_poison(bw.finish_with_sync(sync))?;
+            finished_new_blobs.push(stats);
         }
 
-        let new_sst_metas =
-            self.write_split_l1_ssts(cf_id, cf_name, epoch, &final_entries, &[], &[])?;
+        let split_res = self.write_split_l1_ssts(cf_id, cf_name, epoch, &final_entries, &[], &[]);
+        let new_sst_metas = self.run_or_poison(split_res)?;
+
+        if self.sync_on_flush && (!finished_new_blobs.is_empty() || !new_sst_metas.is_empty()) {
+            let res = manifest_writer::sync_dir(&self.dir);
+            self.run_or_poison(res)?;
+        }
+
+        // Open new SSTs before publishing their MANIFEST edit.
+        let mut new_opened = Vec::with_capacity(new_sst_metas.len());
+        for meta in &new_sst_metas {
+            let reader = SstReader::open(&self.dir.join(format!("{:06}.sst", meta.number)))?;
+            new_opened.push(OpenedSst {
+                meta: meta.clone(),
+                reader,
+            });
+        }
 
         let mut edit = VersionEditBuilder {
             column_family: cf_id,
             next_file_number: Some(self.next_file_number),
             last_sequence: Some(self.last_sequence),
             deleted_files: deleted_ssts.clone(),
-            new_files: new_sst_metas.clone(),
+            new_files: new_sst_metas,
             ..Default::default()
         };
         for bs in &finished_new_blobs {
@@ -1255,19 +1365,13 @@ impl Db {
         for (&bnum, &(gc, gb)) in &all_garbage {
             edit.blob_garbages.push((bnum, gc, gb));
         }
-        manifest_writer::append_edits_with_sync(
+        let manifest_res = manifest_writer::append_edits_with_sync(
             &self.dir,
             &self.manifest_name,
             &[edit],
             self.sync_on_flush,
-        )?;
-
-        // Update in-memory state and unlink obsolete SSTs & fully-dead .blob files.
-        let mut new_opened = Vec::with_capacity(new_sst_metas.len());
-        for meta in new_sst_metas {
-            let reader = SstReader::open(&self.dir.join(format!("{:06}.sst", meta.number)))?;
-            new_opened.push(OpenedSst { meta, reader });
-        }
+        );
+        self.run_or_poison(manifest_res)?;
 
         let dead_blob_files: Vec<u64> = {
             let cf = self.cfs.get_mut(cf_name).unwrap();

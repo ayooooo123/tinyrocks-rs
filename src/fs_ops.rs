@@ -155,15 +155,10 @@ impl HookedFile {
         }
         #[cfg(not(any(test, feature = "fault-injection")))]
         {
-            self.file.sync_data()
+            sync_data(&self.file, Path::new(""), IoTarget::Wal)
         }
     }
 
-    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
-        self.file.metadata()
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn set_len(&self, size: u64) -> io::Result<()> {
         #[cfg(any(test, feature = "fault-injection"))]
         {
@@ -171,7 +166,7 @@ impl HookedFile {
         }
         #[cfg(not(any(test, feature = "fault-injection")))]
         {
-            self.file.set_len(size)
+            set_len(&self.file, Path::new(""), IoTarget::Wal, size)
         }
     }
 }
@@ -213,6 +208,28 @@ impl Write for HookedFile {
     }
 }
 
+#[cfg(target_vendor = "apple")]
+fn fsync_fd(file: &File, ignore_einval: bool) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn fsync(fd: i32) -> i32;
+    }
+    loop {
+        // SAFETY: `file` owns a valid open file descriptor for the duration of this call.
+        let rc = unsafe { fsync(file.as_raw_fd()) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::InvalidInput if ignore_einval => return Ok(()),
+            _ => return Err(err),
+        }
+    }
+}
+
 pub(crate) fn sync_data(file: &File, path: &Path, target: IoTarget) -> io::Result<()> {
     #[cfg(any(test, feature = "fault-injection"))]
     match fault_injection::intercept(fault_injection::IoOp::SyncData, target, path, None) {
@@ -224,7 +241,25 @@ pub(crate) fn sync_data(file: &File, path: &Path, target: IoTarget) -> io::Resul
     }
     #[cfg(not(any(test, feature = "fault-injection")))]
     let _ = (path, target);
-    file.sync_data()
+    #[cfg(target_vendor = "apple")]
+    {
+        match file.sync_data() {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                fsync_fd(file, false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        file.sync_data()
+    }
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -236,10 +271,30 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
             return Err(io::Error::new(kind, "injected sync_dir fault"));
         }
     }
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
     {
         let d = File::open(dir)?;
-        d.sync_all()
+        match d.sync_all() {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                fsync_fd(&d, true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    {
+        let d = File::open(dir)?;
+        match d.sync_all() {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(err) => Err(err),
+        }
     }
     #[cfg(not(unix))]
     {
