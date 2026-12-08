@@ -11,6 +11,7 @@ use crate::coding::{
     ChecksumType, CompressionType, checksum_modifier_for_context, compute_builtin_checksum,
     compute_builtin_checksum_with_last_byte, put_varint32, put_varint64,
 };
+use crate::fs_ops::{HookedFile, IoTarget};
 use crate::keys::{InternalKey, ParsedInternalKey, ValueType};
 use crate::range_del::RangeTombstone;
 use crate::sst::BlockHandle;
@@ -140,7 +141,7 @@ pub fn write_sst_with_sync(
     );
 
     let path = db_dir.join(format!("{file_number:06}.sst"));
-    let file = File::create(path)?;
+    let file = HookedFile::new(File::create(&path)?, &path, IoTarget::Sst);
     let mut writer = BufWriter::with_capacity(256 * 1024, file);
     let mut offset = 0u64;
 

@@ -5,6 +5,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::coding::{CompressionType, get_varint64, mask_crc, put_varint64};
+use crate::fs_ops::{HookedFile, IoTarget};
 use crate::snappy;
 use crate::{Error, Result};
 
@@ -39,7 +40,7 @@ pub struct BlobFileStats {
 /// Writes an uncompressed RocksDB integrated BlobDB `*.blob` file.
 pub struct BlobFileWriter {
     file_number: u64,
-    writer: BufWriter<File>,
+    writer: BufWriter<HookedFile>,
     offset: u64,
     blob_count: u64,
     total_blob_bytes: u64,
@@ -48,7 +49,7 @@ pub struct BlobFileWriter {
 impl BlobFileWriter {
     pub fn create(db_dir: &Path, file_number: u64, cf_id: u32) -> Result<Self> {
         let path = db_dir.join(format!("{file_number:06}.blob"));
-        let file = File::create(path)?;
+        let file = HookedFile::new(File::create(&path)?, &path, IoTarget::Blob);
         let mut writer = BufWriter::with_capacity(512 * 1024, file);
         let mut hdr = Vec::with_capacity(BLOB_HEADER_SIZE);
         hdr.extend_from_slice(&BLOB_MAGIC.to_le_bytes());

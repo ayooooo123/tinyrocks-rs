@@ -1,10 +1,12 @@
 //! RocksDB `MANIFEST-*` `VersionEdit` encoder and atomic `CURRENT` / manifest appender.
 
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 
 use crate::Result;
 use crate::coding::{put_length_prefixed_slice, put_varint32, put_varint64};
+use crate::fs_ops::{self, HookedFile, IoTarget};
 use crate::log::LogWriter;
 use crate::manifest::SstFileMeta;
 
@@ -138,20 +140,18 @@ fn put_custom_varint(dst: &mut Vec<u8>, tag: u32, val: u64) {
     put_length_prefixed_slice(dst, &tmp);
 }
 
-/// Best-effort directory fsync so newly created/renamed SST, blob, and CURRENT entries
-/// survive sudden power loss.
-pub fn sync_dir(dir: &Path) {
-    #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
+/// Syncs directory entries for `dir` so newly created/renamed SST, blob, WAL, and
+/// `CURRENT` entries survive power loss. Surfaces open and sync errors (on Apple, retries
+/// plain `fsync(2)` after any `F_FULLFSYNC` error; ignores only `EINVAL` from plain
+/// directory `fsync`; non-Unix targets do not sync directory handles).
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    fs_ops::sync_dir(dir)?;
+    Ok(())
 }
 
 /// Appends one or more `VersionEditBuilder` records to the active `MANIFEST-*` and syncs it.
+///
+/// See [`append_edits_with_sync`] for rollback semantics on error.
 pub fn append_edits(
     db_dir: &Path,
     manifest_name: &str,
@@ -162,6 +162,11 @@ pub fn append_edits(
 
 /// Same as [`append_edits`], with caller-controlled fsync (`sync = false` writes
 /// through the OS page cache without `F_FULLFSYNC` on routine cache flushes).
+///
+/// On any write or sync failure, attempts a best-effort truncation back to `initial_len`
+/// and returns the original error. Because rollback itself can fail on a damaged or full
+/// disk, callers must stop appending to this manifest file after any error (fail closed
+/// until reopen or switch to a fresh manifest).
 pub fn append_edits_with_sync(
     db_dir: &Path,
     manifest_name: &str,
@@ -170,16 +175,44 @@ pub fn append_edits_with_sync(
 ) -> Result<()> {
     let path = db_dir.join(manifest_name);
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
-    let initial_len = file.metadata()?.len() as usize;
-    let mut lw = LogWriter::new(file, initial_len);
-    for edit in edits {
-        lw.add_record(&edit.encode())?;
+    let initial_len = file.metadata()?.len();
+    write_edits_to_file(db_dir, &path, file, initial_len, edits, sync)
+}
+
+fn write_edits_to_file(
+    db_dir: &Path,
+    path: &Path,
+    file: File,
+    initial_len: u64,
+    edits: &[VersionEditBuilder],
+    sync: bool,
+) -> Result<()> {
+    let mut encoded = Vec::new();
+    {
+        let mut lw = LogWriter::new(&mut encoded, initial_len as usize);
+        for edit in edits {
+            lw.add_record(&edit.encode())?;
+        }
+        lw.flush()?;
     }
-    lw.flush()?;
-    let file = lw.into_inner();
-    if sync {
-        file.sync_data()?;
-        sync_dir(db_dir);
+
+    let mut hooked = HookedFile::new(file, path, IoTarget::Manifest);
+    let write_res: Result<()> = (|| {
+        hooked.write_all(&encoded)?;
+        hooked.flush()?;
+        if sync {
+            hooked.sync_data()?;
+            sync_dir(db_dir)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        // Best-effort rollback of any partial/torn bytes before surfacing the original error.
+        if hooked.set_len(initial_len).is_ok() {
+            let _ = hooked.sync_data();
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -215,21 +248,34 @@ pub fn create_new_manifest(db_dir: &Path, cf_names: &[&str]) -> Result<String> {
         });
     }
 
-    append_edits(db_dir, &manifest_name, &edits)?;
+    // Write the initial unpublished MANIFEST from byte 0 (truncating any torn bytes left
+    // behind by a previously failed initialization before CURRENT existed).
+    let manifest_path = db_dir.join(&manifest_name);
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&manifest_path)?;
+    write_edits_to_file(db_dir, &manifest_path, file, 0, &edits, true)?;
 
     // Atomically write CURRENT -> "MANIFEST-000001\n".
     let tmp = db_dir.join("CURRENT.tmp");
-    std::fs::write(&tmp, format!("{manifest_name}\n"))?;
-    File::open(&tmp)?.sync_data()?;
-    std::fs::rename(&tmp, db_dir.join("CURRENT"))?;
+    {
+        let mut f = HookedFile::new(File::create(&tmp)?, &tmp, IoTarget::CurrentTmp);
+        f.write_all(format!("{manifest_name}\n").as_bytes())?;
+        f.sync_data()?;
+    }
+    let current = db_dir.join("CURRENT");
+    fs_ops::rename(&tmp, &current, IoTarget::Current)?;
 
     // Write minimal IDENTITY file if absent.
     let id_path = db_dir.join("IDENTITY");
     if !id_path.exists() {
-        std::fs::write(&id_path, "00000000-0000-4000-8000-000000000001\n")?;
-        File::open(&id_path)?.sync_data()?;
+        let mut f = HookedFile::new(File::create(&id_path)?, &id_path, IoTarget::Identity);
+        f.write_all(b"00000000-0000-4000-8000-000000000001\n")?;
+        f.sync_data()?;
     }
-    sync_dir(db_dir);
+    sync_dir(db_dir)?;
 
     Ok(manifest_name)
 }
