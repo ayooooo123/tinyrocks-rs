@@ -4,8 +4,10 @@
 //! - rust-storage #1: sync ordering (blob/SST data -> dir sync -> MANIFEST sync -> dir sync -> unlink)
 //!   and surfacing `sync_dir` / `sync_data` / `rename` errors.
 //! - rust-storage #2: failed WAL sync must keep the WAL writer installed and poison writes until reopen.
-//! - rust-storage #4: mid-log CRC mismatch or non-newest WAL truncation must return `Error::Corruption`
-//!   without truncating the MANIFEST or deleting files referenced by later edits.
+//! - rust-storage #4: mid-MANIFEST CRC mismatch returns `Error::Corruption` without truncating
+//!   the MANIFEST or deleting files; non-tear WAL corruption uses RocksDB `POINT_IN_TIME` recovery
+//!   (stops at the first bad record, reports it, flushes recovered state, advances MANIFEST
+//!   `log_number` past the corrupt and later WALs, and never deletes SST files).
 //! - rust-storage N1: failed/short MANIFEST append must roll back torn bytes and poison writes so no
 //!   later edit can ever be appended after a torn record.
 
@@ -238,6 +240,10 @@ fn bug1_flush_syncs_outputs_and_dir_before_manifest_and_manifest_before_unlink()
         .iter()
         .position(|e| e.op == IoOp::SyncData && e.target == IoTarget::Sst)
         .expect("flush_cf must sync_data new SST file");
+    let idx_wal_sync = evs
+        .iter()
+        .position(|e| e.op == IoOp::SyncData && e.target == IoTarget::Wal)
+        .expect("flush_cf must sync_data outgoing WAL before rotation/MANIFEST write");
     let idx_manifest_write = evs
         .iter()
         .position(|e| e.op == IoOp::Write && e.target == IoTarget::Manifest)
@@ -245,9 +251,9 @@ fn bug1_flush_syncs_outputs_and_dir_before_manifest_and_manifest_before_unlink()
     let idx_pre_manifest_dir_sync = evs
         .iter()
         .enumerate()
-        .find(|(i, e)| *i > idx_sst_sync && *i < idx_manifest_write && e.op == IoOp::SyncDir)
+        .find(|(i, e)| *i > idx_wal_sync && *i < idx_manifest_write && e.op == IoOp::SyncDir)
         .map(|(i, _)| i)
-        .expect("flush_cf must sync_dir after new SST/blob creation and BEFORE MANIFEST write");
+        .expect("flush_cf must sync_dir after new SST/blob/WAL creation and BEFORE MANIFEST write");
     let idx_manifest_sync = evs
         .iter()
         .enumerate()
@@ -269,6 +275,7 @@ fn bug1_flush_syncs_outputs_and_dir_before_manifest_and_manifest_before_unlink()
 
     assert!(idx_blob_sync < idx_pre_manifest_dir_sync);
     assert!(idx_sst_sync < idx_pre_manifest_dir_sync);
+    assert!(idx_wal_sync < idx_pre_manifest_dir_sync);
     assert!(idx_pre_manifest_dir_sync < idx_manifest_write);
     assert!(idx_manifest_write < idx_manifest_sync);
     assert!(idx_manifest_sync < idx_post_manifest_dir_sync);
@@ -283,6 +290,7 @@ fn bug1_flush_fault_at_every_sync_and_write_boundary_preserves_old_wal() {
         (IoOp::SyncData, IoTarget::Blob, 1, "blob_sync"),
         (IoOp::Write, IoTarget::Sst, 1, "sst_write"),
         (IoOp::SyncData, IoTarget::Sst, 1, "sst_sync"),
+        (IoOp::SyncData, IoTarget::Wal, 1, "outgoing_wal_sync"),
         (IoOp::SyncDir, IoTarget::Dir, 1, "pre_manifest_dir_sync"),
         (IoOp::Write, IoTarget::Manifest, 1, "manifest_write"),
         (IoOp::SyncData, IoTarget::Manifest, 1, "manifest_sync"),
@@ -755,13 +763,19 @@ fn bug4_eof_torn_manifest_tail_reopens_cleanly_while_bad_crc_fails() {
 }
 
 #[test]
-fn bug4_mid_wal_crc_corruption_and_older_wal_truncation_return_corruption() {
+fn bug4_wal_corruption_uses_point_in_time_recovery_and_preserves_ssts() {
     // Part A: 3 WAL records in one file, bad CRC in record 2, valid record 3 after it.
+    // RocksDB POINT_IN_TIME recovery stops at record 2, reports the corruption, keeps k1 and
+    // all SSTs (deleting zero SSTs), advances MANIFEST log_number past the corrupt WAL, and
+    // allows subsequent writes and clean reopens.
     {
         let dir = tempfile::tempdir().expect("tempdir");
         {
             let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
             let cf = db.cf_id(CF).expect("cf_id");
+            write_and_sync_wal(&mut db, cf, &[(b"sst/0", b"sst-val")]);
+            db.flush_cf(CF).expect("flush sst");
+
             for i in 1..=3 {
                 let mut b = WriteBatch::default();
                 b.put_cf(cf, format!("k{i}").as_bytes(), format!("v{i}").as_bytes());
@@ -770,25 +784,110 @@ fn bug4_mid_wal_crc_corruption_and_older_wal_truncation_return_corruption() {
             db.flush_wal(true).expect("sync wal");
         }
 
-        let wals = list_ext(dir.path(), "log");
-        let wal_path = dir.path().join(wals.last().expect("wal"));
+        // Plant an extra unreferenced SST to verify WAL corruption recovery never deletes any SST.
+        let sentinel_sst = "999999.sst".to_string();
+        fs::write(dir.path().join(&sentinel_sst), b"sentinel").expect("write sentinel sst");
+        let ssts_before: HashSet<String> = list_ext(dir.path(), "sst").into_iter().collect();
+        assert!(ssts_before.len() >= 2);
+
+        let wals_before = list_ext(dir.path(), "log");
+        let corrupt_wal_name = wals_before.last().expect("wal").clone();
+        let wal_path = dir.path().join(&corrupt_wal_name);
         let mut wal_bytes = fs::read(&wal_path).expect("read wal");
         let (rec1_off, rec1_len) = nth_record_offset(&wal_bytes, 1);
         assert!(rec1_off + rec1_len < wal_bytes.len());
         wal_bytes[rec1_off + HEADER_SIZE] ^= 0xff;
         fs::write(&wal_path, &wal_bytes).expect("write corrupt wal");
 
-        let err = match Db::open_rw(dir.path(), &[CF]) {
-            Ok(_) => panic!("open_rw must reject mid-WAL CRC mismatch"),
-            Err(err) => err,
-        };
+        // Read-only open succeeds with point-in-time prefix and leaves disk untouched.
+        {
+            let ro = Db::open_read_only(dir.path()).expect("read-only point-in-time open");
+            assert!(
+                ro.wal_recovery_corruption().is_some(),
+                "read-only open must report WAL corruption"
+            );
+            assert_eq!(
+                ro.get_cf(CF, b"sst/0").expect("sst/0").as_deref(),
+                Some(b"sst-val".as_slice())
+            );
+            assert_eq!(
+                ro.get_cf(CF, b"k1").expect("k1").as_deref(),
+                Some(b"v1".as_slice())
+            );
+            assert_eq!(ro.get_cf(CF, b"k2").expect("k2"), None);
+            assert_eq!(ro.get_cf(CF, b"k3").expect("k3"), None);
+            assert!(wal_path.exists(), "read-only open must not remove WAL");
+        }
+
+        // Writable open succeeds, reports corruption, preserves every pre-existing SST, flushes
+        // recovered k1 durably, advances MANIFEST log_number past the corrupt WAL, and retires it.
+        {
+            let mut db = Db::open_rw(dir.path(), &[CF]).expect("writable point-in-time open");
+            assert!(
+                db.wal_recovery_corruption().is_some(),
+                "writable open must report WAL corruption"
+            );
+            assert_eq!(
+                db.get_cf(CF, b"sst/0").expect("sst/0").as_deref(),
+                Some(b"sst-val".as_slice())
+            );
+            assert_eq!(
+                db.get_cf(CF, b"k1").expect("k1").as_deref(),
+                Some(b"v1".as_slice())
+            );
+            assert_eq!(
+                db.get_cf(CF, b"k2").expect("k2"),
+                None,
+                "corrupt record k2 must not be recovered"
+            );
+            assert_eq!(
+                db.get_cf(CF, b"k3").expect("k3"),
+                None,
+                "record k3 after corrupt record k2 must not be recovered"
+            );
+
+            let ssts_after: HashSet<String> = list_ext(dir.path(), "sst").into_iter().collect();
+            for sst in &ssts_before {
+                assert!(
+                    ssts_after.contains(sst),
+                    "WAL corruption recovery must never delete SST {sst}"
+                );
+            }
+            assert!(
+                !wal_path.exists(),
+                "corrupt WAL {corrupt_wal_name} must be retired after moving MANIFEST log_number past it"
+            );
+
+            // Store accepts new writes after point-in-time recovery.
+            let cf = db.cf_id(CF).expect("cf_id");
+            write_and_sync_wal(&mut db, cf, &[(b"k4", b"v4")]);
+        }
+
+        // Second reopen sees no WAL corruption and retains sst/0, k1, and k4.
+        let db2 = Db::open_rw(dir.path(), &[CF]).expect("second reopen after recovery");
         assert!(
-            matches!(err, Error::Corruption(_)),
-            "expected Error::Corruption, got {err:?}"
+            db2.wal_recovery_corruption().is_none(),
+            "second reopen must not replay the retired corrupt WAL"
+        );
+        assert_eq!(
+            db2.get_cf(CF, b"sst/0").expect("sst/0").as_deref(),
+            Some(b"sst-val".as_slice())
+        );
+        assert_eq!(
+            db2.get_cf(CF, b"k1").expect("k1").as_deref(),
+            Some(b"v1".as_slice())
+        );
+        assert_eq!(db2.get_cf(CF, b"k2").expect("k2"), None);
+        assert_eq!(db2.get_cf(CF, b"k3").expect("k3"), None);
+        assert_eq!(
+            db2.get_cf(CF, b"k4").expect("k4").as_deref(),
+            Some(b"v4".as_slice())
         );
     }
 
-    // Part B: Two live WAL files; older (non-newest) WAL has a truncated tail -> must error.
+    // Part B: Two live WAL files; older (non-newest) WAL has a truncated tail -> point-in-time
+    // recovery stops at the older WAL's fault, skips the newer WAL (no timeline hole), reports
+    // corruption, preserves all SSTs, moves MANIFEST log_number past both WALs, and retires them.
     {
         let dir = tempfile::tempdir().expect("tempdir");
         {
@@ -810,6 +909,7 @@ fn bug4_mid_wal_crc_corruption_and_older_wal_truncation_return_corruption() {
             db.flush_wal(true).expect("sync wal 2");
         }
 
+        let ssts_before: HashSet<String> = list_ext(dir.path(), "sst").into_iter().collect();
         let wals = list_ext(dir.path(), "log");
         assert!(
             wals.len() >= 2,
@@ -823,13 +923,58 @@ fn bug4_mid_wal_crc_corruption_and_older_wal_truncation_return_corruption() {
             .write_all(&[0xde, 0xad, 0xbe, 0xef, 0x20, 0x00, 0x01, 0x99, 0x88])
             .expect("append torn bytes to older wal");
 
-        let err = match Db::open_rw(dir.path(), &[CF]) {
-            Ok(_) => panic!("open_rw must reject truncated older (non-newest) WAL"),
-            Err(err) => err,
-        };
-        assert!(
-            matches!(err, Error::Corruption(_)),
-            "expected Error::Corruption for truncated older WAL, got {err:?}"
+        {
+            let mut db = Db::open_rw(dir.path(), &[CF])
+                .expect("point-in-time recovery on truncated older WAL must succeed");
+            assert!(
+                db.wal_recovery_corruption().is_some(),
+                "truncated older WAL must be reported as WAL corruption"
+            );
+            assert_eq!(
+                db.get_cf(CF, b"cs/1").expect("cs/1").as_deref(),
+                Some(b"c1".as_slice())
+            );
+            assert_eq!(
+                db.get_cf("default", b"def/1").expect("def/1").as_deref(),
+                Some(b"v1".as_slice())
+            );
+            assert_eq!(
+                db.get_cf("default", b"def/2").expect("def/2"),
+                None,
+                "newer WAL after a corrupt older WAL must be skipped to preserve point-in-time order"
+            );
+            let ssts_after: HashSet<String> = list_ext(dir.path(), "sst").into_iter().collect();
+            for sst in &ssts_before {
+                assert!(
+                    ssts_after.contains(sst),
+                    "WAL recovery must never delete existing SST {sst}"
+                );
+            }
+            for old_wal in &wals {
+                assert!(
+                    !dir.path().join(old_wal).exists(),
+                    "corrupt and subsequent WAL {old_wal} must be retired after MANIFEST advances"
+                );
+            }
+
+            let default_cf = db.cf_id("default").expect("default cf");
+            write_and_sync_wal(&mut db, default_cf, &[(b"def/3", b"v3")]);
+        }
+
+        let db2 = Db::open_rw(dir.path(), &[CF]).expect("second reopen");
+        assert!(db2.wal_recovery_corruption().is_none());
+        assert_eq!(
+            db2.get_cf(CF, b"cs/1").expect("cs/1").as_deref(),
+            Some(b"c1".as_slice())
+        );
+        assert_eq!(
+            db2.get_cf("default", b"def/1").expect("def/1").as_deref(),
+            Some(b"v1".as_slice())
+        );
+        assert_eq!(db2.get_cf("default", b"def/2").expect("def/2"), None);
+        assert_eq!(
+            db2.get_cf("default", b"def/3").expect("def/3").as_deref(),
+            Some(b"v3".as_slice())
         );
     }
 }
@@ -1060,6 +1205,10 @@ fn round2_1_torn_wal_repaired_on_reopen_survives_second_reopen() {
     // First writable reopen recovers key/a, repairs the torn WAL tail, and opens a newer WAL.
     {
         let mut db = Db::open_rw(dir.path(), &[CF]).expect("first reopen");
+        assert!(
+            db.wal_recovery_corruption().is_none(),
+            "newest-WAL torn tail is a normal tear, not WAL corruption"
+        );
         assert_eq!(
             db.get_cf(CF, b"key/a").expect("get a").as_deref(),
             Some(b"val-a".as_slice())
@@ -1070,6 +1219,10 @@ fn round2_1_torn_wal_repaired_on_reopen_survives_second_reopen() {
 
     // Second reopen: the first WAL is now an older WAL; it must open cleanly with both A and B.
     let db = Db::open_rw(dir.path(), &[CF]).expect("second reopen must succeed");
+    assert!(
+        db.wal_recovery_corruption().is_none(),
+        "repaired older WAL must not trigger point-in-time recovery or skip key/b"
+    );
     assert_eq!(
         db.get_cf(CF, b"key/a").expect("get a").as_deref(),
         Some(b"val-a".as_slice())
@@ -1399,81 +1552,201 @@ fn round2_6_incremental_l0_to_l1_compaction_syncs_before_manifest_and_unlinks_af
 }
 
 #[test]
-fn round2_7_explicit_wal_sync_covers_rotated_still_live_wal() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
-    let default_cf = db.cf_id("default").expect("default cf");
-    let corestore_cf = db.cf_id(CF).expect("corestore cf");
-
-    // Write A to `default` and B to `corestore` into the same WAL without calling flush_wal.
-    let mut batch = WriteBatch::default();
-    batch.put_cf(default_cf, b"fam_a/key", b"val-a");
-    batch.put_cf(corestore_cf, b"fam_b/key", b"val-b");
-    db.write_batch(&batch, false).expect("write both CFs");
-
-    let wals_before_flush = list_ext(dir.path(), "log");
-    assert_eq!(wals_before_flush.len(), 1);
-    let prior_wal_name = wals_before_flush[0].clone();
-
-    // Flushing only `corestore` rotates to a new WAL while keeping `prior_wal_name` live for `default`.
-    db.flush_cf(CF).expect("flush corestore");
-    let wals_after_flush = list_ext(dir.path(), "log");
-    assert!(
-        wals_after_flush.contains(&prior_wal_name),
-        "prior WAL must stay live for unflushed default CF"
-    );
-    assert!(wals_after_flush.len() >= 2);
-
-    // Explicit flush_wal(true) must sync the prior still-live WAL as well as the active WAL.
-    let synced_wals: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+fn round2_7_wal_rotation_syncs_old_wal_and_explicit_wal_sync_covers_prior_live_wals() {
+    // Part A: At WAL rotation with sync_on_flush=true, flush_cf must sync the old WAL BEFORE
+    // creating the new WAL file (not merely before dropping the old writer or syncing MANIFEST).
+    // Fail-before check: write records after the last sync, assert unsynced bytes exist in the
+    // old WAL, and at the very first I/O hook where the new WAL file exists on disk, keep the
+    // new WAL file and cut the old WAL mid-record inside whatever unsynced range remains.
+    // Wrong order (new WAL created before old WAL is synced): unsynced range still exists, old
+    // WAL is torn mid-record, and reopen fails/reports corruption. Right order: unsynced range
+    // is empty, nothing is cut, and reopen succeeds cleanly with all writes intact.
     {
-        let synced = Rc::clone(&synced_wals);
-        let _guard = install_hook(move |ev| {
-            if ev.op == IoOp::SyncData
-                && ev.target == IoTarget::Wal
-                && let Some(name) = ev.path.file_name().and_then(|n| n.to_str())
-            {
-                synced.borrow_mut().push(name.to_string());
-            }
-            FaultAction::Continue
-        });
-        db.flush_wal(true).expect("flush_wal(true)");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
+        let default_cf = db.cf_id("default").expect("default cf");
+        let corestore_cf = db.cf_id(CF).expect("corestore cf");
+
+        // Synced prefix in WAL #1.
+        write_and_sync_wal(&mut db, default_cf, &[(b"fam_a/base", b"base-a")]);
+        let wals_before = list_ext(dir.path(), "log");
+        assert_eq!(wals_before.len(), 1);
+        let old_wal_name = wals_before[0].clone();
+        let old_wal_path = dir.path().join(&old_wal_name);
+        let synced_prefix_len = fs::metadata(&old_wal_path).expect("stat base").len() as usize;
+
+        // Unsynced writes appended to WAL #1 for both CFs before rotating via flush_cf(CF).
+        let mut batch = WriteBatch::default();
+        batch.put_cf(default_cf, b"fam_a/key", b"val-a-unsynced-before-rotate");
+        batch.put_cf(corestore_cf, b"fam_b/key", b"val-b-unsynced-before-rotate");
+        db.write_batch(&batch, false).expect("write both CFs");
+        let full_wal_len = fs::metadata(&old_wal_path).expect("stat full").len() as usize;
+        assert!(
+            full_wal_len > synced_prefix_len + 16,
+            "old WAL must have unsynced bytes before rotation"
+        );
+
+        // Track durable synced length of `old_wal_name` and capture a power-cut crash image at
+        // the very first I/O hook where the new WAL file exists on disk (BEFORE updating
+        // durable_len for the current event, since hooks fire before the syscall executes).
+        let durable_old_wal_len = Rc::new(RefCell::new(synced_prefix_len));
+        let crash_image: Rc<RefCell<Option<BTreeMap<String, Vec<u8>>>>> =
+            Rc::new(RefCell::new(None));
+        {
+            let durable_len = Rc::clone(&durable_old_wal_len);
+            let snap = Rc::clone(&crash_image);
+            let db_dir = dir.path().to_path_buf();
+            let target_wal = old_wal_name.clone();
+            let _guard = install_hook(move |ev| {
+                let current_wals = list_ext(&db_dir, "log");
+                if snap.borrow().is_none() && current_wals.len() >= 2 {
+                    let synced = *durable_len.borrow();
+                    let mut mid_cut_img = BTreeMap::new();
+                    for entry in fs::read_dir(&db_dir).expect("read_dir").flatten() {
+                        let p = entry.path();
+                        if p.is_file()
+                            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                            && name != "LOCK"
+                        {
+                            let mut bytes = fs::read(&p).expect("read file");
+                            if name == target_wal && bytes.len() > synced {
+                                // Cut mid-record inside whatever unsynced range remains.
+                                let cut = (synced + 5).min(bytes.len() - 1);
+                                bytes.truncate(cut);
+                            }
+                            mid_cut_img.insert(name.to_string(), bytes);
+                        }
+                    }
+                    *snap.borrow_mut() = Some(mid_cut_img);
+                }
+                if ev.op == IoOp::SyncData
+                    && ev.target == IoTarget::Wal
+                    && ev.path.file_name().and_then(|n| n.to_str()) == Some(target_wal.as_str())
+                    && let Ok(meta) = fs::metadata(&ev.path)
+                {
+                    *durable_len.borrow_mut() = meta.len() as usize;
+                }
+                FaultAction::Continue
+            });
+            db.flush_cf(CF).expect("flush corestore");
+        }
+
+        let img = crash_image
+            .borrow_mut()
+            .take()
+            .expect("must have captured crash image right after new WAL creation");
+        let crash_wals: Vec<&String> = img.keys().filter(|k| k.ends_with(".log")).collect();
+        assert!(
+            crash_wals.len() >= 2,
+            "crash image must contain both old WAL and new WAL: {crash_wals:?}"
+        );
+        let crash_dir = tempfile::tempdir().expect("crash tempdir");
+        for (fname, bytes) in &img {
+            fs::write(crash_dir.path().join(fname), bytes).expect("write crash file");
+        }
+        let reopened = Db::open_rw(crash_dir.path(), &[CF])
+            .expect("reopen after new WAL creation must succeed");
+        assert!(
+            reopened.wal_recovery_corruption().is_none(),
+            "old WAL must be whole on disk before new WAL exists, got corruption: {:?}",
+            reopened.wal_recovery_corruption()
+        );
+        assert_eq!(
+            reopened
+                .get_cf("default", b"fam_a/base")
+                .expect("base")
+                .as_deref(),
+            Some(b"base-a".as_slice())
+        );
+        assert_eq!(
+            reopened
+                .get_cf("default", b"fam_a/key")
+                .expect("fam_a")
+                .as_deref(),
+            Some(b"val-a-unsynced-before-rotate".as_slice())
+        );
+        assert_eq!(
+            reopened.get_cf(CF, b"fam_b/key").expect("fam_b").as_deref(),
+            Some(b"val-b-unsynced-before-rotate".as_slice())
+        );
     }
-    assert!(
-        synced_wals.borrow().contains(&prior_wal_name),
-        "flush_wal(true) must sync prior live WAL {prior_wal_name}; synced: {:?}",
-        synced_wals.borrow()
-    );
 
-    // Also verify a sync error on a still-live prior WAL fails flush_wal(true) and poisons writes.
-    let mut b2 = WriteBatch::default();
-    b2.put_cf(default_cf, b"fam_a/key2", b"val-a2");
-    b2.put_cf(corestore_cf, b"fam_b/key2", b"val-b2");
-    db.write_batch(&b2, false).expect("write second batch");
-    let prior_wal2 = list_ext(dir.path(), "log").last().expect("wal2").clone();
-    db.flush_cf(CF).expect("flush corestore 2");
+    // Part B: Explicit flush_wal(true) must also sync any prior still-live unsynced WAL
+    // (e.g. rotated while sync_on_flush=false or retained across reopen), and a sync error
+    // on that prior WAL must fail flush_wal(true) and poison writes until reopen.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
+        db.set_sync_on_flush(false);
+        let default_cf = db.cf_id("default").expect("default cf");
+        let corestore_cf = db.cf_id(CF).expect("corestore cf");
 
-    let fail_res = {
-        let target_name = prior_wal2.clone();
-        let _guard = install_hook(move |ev| {
-            if ev.op == IoOp::SyncData
-                && ev.target == IoTarget::Wal
-                && ev.path.file_name().and_then(|n| n.to_str()) == Some(target_name.as_str())
-            {
-                return FaultAction::Fail(ErrorKind::Other);
-            }
-            FaultAction::Continue
-        });
-        db.flush_wal(true)
-    };
-    assert!(
-        fail_res.is_err(),
-        "flush_wal(true) must fail when syncing a prior still-live WAL fails"
-    );
-    let mut b3 = WriteBatch::default();
-    b3.put_cf(default_cf, b"fam_a/poisoned", b"nope");
-    assert!(
-        db.write_batch(&b3, false).is_err(),
-        "failed prior-WAL sync must poison subsequent writes until reopen"
-    );
+        let mut batch = WriteBatch::default();
+        batch.put_cf(default_cf, b"fam_a/key", b"val-a");
+        batch.put_cf(corestore_cf, b"fam_b/key", b"val-b");
+        db.write_batch(&batch, false).expect("write both CFs");
+
+        let wals_before_flush = list_ext(dir.path(), "log");
+        assert_eq!(wals_before_flush.len(), 1);
+        let prior_wal_name = wals_before_flush[0].clone();
+
+        db.flush_cf(CF).expect("flush corestore (relaxed)");
+        let wals_after_flush = list_ext(dir.path(), "log");
+        assert!(
+            wals_after_flush.contains(&prior_wal_name),
+            "prior WAL must stay live for unflushed default CF"
+        );
+        assert!(wals_after_flush.len() >= 2);
+
+        let synced_wals: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let synced = Rc::clone(&synced_wals);
+            let _guard = install_hook(move |ev| {
+                if ev.op == IoOp::SyncData
+                    && ev.target == IoTarget::Wal
+                    && let Some(name) = ev.path.file_name().and_then(|n| n.to_str())
+                {
+                    synced.borrow_mut().push(name.to_string());
+                }
+                FaultAction::Continue
+            });
+            db.flush_wal(true).expect("flush_wal(true)");
+        }
+        assert!(
+            synced_wals.borrow().contains(&prior_wal_name),
+            "flush_wal(true) must sync prior live WAL {prior_wal_name}; synced: {:?}",
+            synced_wals.borrow()
+        );
+
+        let mut b2 = WriteBatch::default();
+        b2.put_cf(default_cf, b"fam_a/key2", b"val-a2");
+        b2.put_cf(corestore_cf, b"fam_b/key2", b"val-b2");
+        db.write_batch(&b2, false).expect("write second batch");
+        let prior_wal2 = list_ext(dir.path(), "log").last().expect("wal2").clone();
+        db.flush_cf(CF).expect("flush corestore 2 (relaxed)");
+
+        let fail_res = {
+            let target_name = prior_wal2.clone();
+            let _guard = install_hook(move |ev| {
+                if ev.op == IoOp::SyncData
+                    && ev.target == IoTarget::Wal
+                    && ev.path.file_name().and_then(|n| n.to_str()) == Some(target_name.as_str())
+                {
+                    return FaultAction::Fail(ErrorKind::Other);
+                }
+                FaultAction::Continue
+            });
+            db.flush_wal(true)
+        };
+        assert!(
+            fail_res.is_err(),
+            "flush_wal(true) must fail when syncing a prior still-live WAL fails"
+        );
+        let mut b3 = WriteBatch::default();
+        b3.put_cf(default_cf, b"fam_a/poisoned", b"nope");
+        assert!(
+            db.write_batch(&b3, false).is_err(),
+            "failed prior-WAL sync must poison subsequent writes until reopen"
+        );
+    }
 }

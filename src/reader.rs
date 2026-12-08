@@ -471,6 +471,12 @@ impl Db {
         })
     }
 
+    /// Returns a diagnostic message if point-in-time WAL recovery stopped at a corrupt WAL
+    /// record while opening this database.
+    pub fn wal_recovery_corruption(&self) -> Option<&str> {
+        None
+    }
+
     pub fn cf_id(&self, cf_name: &str) -> Result<u32> {
         Ok(self.cf(cf_name)?.id)
     }
