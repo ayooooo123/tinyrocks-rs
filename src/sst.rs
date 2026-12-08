@@ -393,6 +393,15 @@ impl SstReader {
         Ok(())
     }
 
+    /// Creates a streaming forward iterator holding at most one decoded data block in RAM.
+    pub fn iter_owned(self: Arc<Self>) -> SstIter {
+        SstIter {
+            reader: self,
+            next_block: 0,
+            current: Vec::new().into_iter(),
+        }
+    }
+
     fn separator_user_key<'a>(&self, sep: &'a [u8]) -> &'a [u8] {
         if self.index_key_is_user_key || sep.len() < 8 {
             sep
@@ -419,6 +428,30 @@ impl SstReader {
             Some(pos)
         } else {
             None
+        }
+    }
+}
+
+/// Streaming forward iterator over an `SstReader` keeping at most one decoded data block in RAM.
+pub struct SstIter {
+    reader: Arc<SstReader>,
+    next_block: usize,
+    current: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
+}
+
+impl SstIter {
+    pub fn next_entry(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        loop {
+            if let Some(entry) = self.current.next() {
+                return Ok(Some(entry));
+            }
+            if self.next_block >= self.reader.index_entries.len() {
+                return Ok(None);
+            }
+            let handle = self.reader.index_entries[self.next_block].handle;
+            self.next_block += 1;
+            let block = read_block(&self.reader.file, &self.reader.footer, handle)?;
+            self.current = decode_standard_block(&block)?.into_iter();
         }
     }
 }

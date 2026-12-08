@@ -212,7 +212,7 @@ fn tinyrocks_writes_and_real_rocksdb_reads_roundtrips_and_compacts_blobs() {
     // Turn 1: tinyrocks creates a brand-new DB, writes small keys + two 512 KiB blobs +
     // point/range deletes, flushes SST + .blob, and leaves one unflushed WAL batch.
     {
-        let mut db = Db::open_rw(dir.path(), &[CF]).unwrap();
+        let db = Db::open_rw(dir.path(), &[CF]).unwrap();
         let cf = db.cf_id(CF).unwrap();
 
         let mut b1 = tinyrocks::WriteBatch::default();
@@ -272,7 +272,7 @@ fn tinyrocks_writes_and_real_rocksdb_reads_roundtrips_and_compacts_blobs() {
 
     // Turn 3: tinyrocks reopens, runs full compaction with blob relocation (reclaiming vid/a's 512 KiB).
     {
-        let mut db = Db::open_rw(dir.path(), &[CF]).unwrap();
+        let db = Db::open_rw(dir.path(), &[CF]).unwrap();
         assert_eq!(db.get_cf(CF, b"vid/a").unwrap(), None);
         assert_eq!(db.get_cf(CF, b"vid/b").unwrap().unwrap(), blob_b);
         assert_eq!(
@@ -504,7 +504,7 @@ fn bloom_filter_interop_bidirectional() {
     // 2. tinyrocks writes FastLocalBloom; real RocksDB 10.4.2 opens and probes it cleanly.
     let dir_t = tempfile::tempdir().unwrap();
     {
-        let mut db = Db::open_rw(dir_t.path(), &[CF]).unwrap();
+        let db = Db::open_rw(dir_t.path(), &[CF]).unwrap();
         let cf = db.cf_id(CF).unwrap();
         let mut b = tinyrocks::WriteBatch::default();
         for (i, k) in keys.iter().enumerate() {
@@ -540,7 +540,7 @@ fn crash_recovery_truncated_wal_manifest_and_orphan_cleanup() {
 
     let dir = tempfile::tempdir().unwrap();
     {
-        let mut db = Db::open_rw(dir.path(), &[CF]).unwrap();
+        let db = Db::open_rw(dir.path(), &[CF]).unwrap();
         let cf = db.cf_id(CF).unwrap();
         let mut b1 = tinyrocks::WriteBatch::default();
         b1.put_cf(cf, b"committed/sst", b"in-sst");
@@ -591,7 +591,7 @@ fn crash_recovery_truncated_wal_manifest_and_orphan_cleanup() {
 
     // Reopen with tinyrocks: recovers committed SST + WAL, repairs MANIFEST tail, unlinks orphans.
     {
-        let mut db = Db::open_rw(dir.path(), &[CF]).unwrap();
+        let db = Db::open_rw(dir.path(), &[CF]).unwrap();
         assert_eq!(
             db.get_cf(CF, b"committed/sst").unwrap().as_deref(),
             Some(b"in-sst".as_slice())
@@ -650,7 +650,7 @@ fn auto_l0_compaction_triggers_and_stays_compatible() {
     let blob_payload = vec![0x42u8; 16 * 1024];
 
     {
-        let mut db = Db::open_rw(dir.path(), &[CF]).unwrap();
+        let db = Db::open_rw(dir.path(), &[CF]).unwrap();
         let cf = db.cf_id(CF).unwrap();
         for batch_idx in 0..12u32 {
             let mut b = tinyrocks::WriteBatch::default();
@@ -701,7 +701,7 @@ fn wal_files_are_reclaimed_when_other_cf_is_unused() {
             .sum()
     };
 
-    let mut db = Db::open_rw(dir.path(), &[CF]).unwrap();
+    let db = Db::open_rw(dir.path(), &[CF]).unwrap();
     let cf = db.cf_id(CF).unwrap();
     let payload = vec![0x99u8; 512 * 1024];
     for i in 0u32..32 {
@@ -799,7 +799,7 @@ fn bench_peartube_workload_tinyrocks_vs_rocksdb() {
     let dir_t = tempfile::tempdir().unwrap();
     let t2 = Instant::now();
     {
-        let mut db = Db::open_rw(dir_t.path(), &[CF]).unwrap();
+        let db = Db::open_rw(dir_t.path(), &[CF]).unwrap();
         let cf = db.cf_id(CF).unwrap();
         for chunk in 0..5u32 {
             let mut b = tinyrocks::WriteBatch::default();

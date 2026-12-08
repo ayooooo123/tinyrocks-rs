@@ -891,7 +891,7 @@ fn bug4_wal_corruption_uses_point_in_time_recovery_and_preserves_ssts() {
     {
         let dir = tempfile::tempdir().expect("tempdir");
         {
-            let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
+            let db = Db::open_rw(dir.path(), &[CF]).expect("open");
             let default_cf = db.cf_id("default").expect("default cf");
             let corestore_cf = db.cf_id(CF).expect("corestore cf");
 
@@ -1676,7 +1676,7 @@ fn round2_7_wal_rotation_syncs_old_wal_and_explicit_wal_sync_covers_prior_live_w
     // on that prior WAL must fail flush_wal(true) and poison writes until reopen.
     {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
+        let db = Db::open_rw(dir.path(), &[CF]).expect("open");
         db.set_sync_on_flush(false);
         let default_cf = db.cf_id("default").expect("default cf");
         let corestore_cf = db.cf_id(CF).expect("corestore cf");

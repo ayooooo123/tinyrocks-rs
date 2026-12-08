@@ -39,5 +39,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --features fault-injection --all-targets -- -D warnings
+      - run: cargo test --release --test l1_splitting -- --test-threads=1
       - run: cargo test --release --test rocksdb_interop -- --test-threads=1
       - run: cargo test --release --features fault-injection --test durability_boundaries

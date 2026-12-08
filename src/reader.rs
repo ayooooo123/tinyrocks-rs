@@ -1,11 +1,12 @@
 //! Unified RocksDB 10.x-compatible database engine: read, write, WAL, flush, BlobDB, and compaction.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
-use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::blob::{self, BlobFileReader, BlobFileWriter, BlobIndex};
 use crate::coding::CompressionType;
@@ -14,8 +15,8 @@ use crate::keys::{InternalKey, ParsedInternalKey, ValueType};
 use crate::log::LogWriter;
 use crate::manifest::{BlobFileMeta, SstFileMeta, VersionState};
 use crate::manifest_writer::{self, VersionEditBuilder};
-use crate::range_del::{RangeTombstone, max_covering_seqno};
-use crate::sst::SstReader;
+use crate::range_del::{FragmentedRangeTombstones, RangeTombstone};
+use crate::sst::{SstIter, SstReader};
 use crate::sst_writer;
 use crate::wal::{self, BatchOp, MemTable, MemValue};
 use crate::{Error, Result};
@@ -27,9 +28,7 @@ const DEFAULT_TARGET_L1_SST_BYTES: usize = 8 * 1024 * 1024;
 const BLOB_RECORD_HEADER_SIZE: u64 = 32;
 const L0_COMPACTION_TRIGGER: usize = 8;
 const WAL_BUF_BYTES: usize = 256 * 1024;
-
-type KeyVersion = (u64, ValueType, Vec<u8>);
-type VersionsByUserKey = BTreeMap<Vec<u8>, Vec<KeyVersion>>;
+const CANCEL_CHECK_INTERVAL: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanDirection {
@@ -73,7 +72,7 @@ impl WriteBatch {
 
 struct OpenedSst {
     meta: SstFileMeta,
-    reader: SstReader,
+    reader: Arc<SstReader>,
 }
 
 struct ColumnFamilyEngine {
@@ -81,23 +80,48 @@ struct ColumnFamilyEngine {
     log_number: u64,
     memtable: MemTable,
     memtable_bytes: usize,
-    levels: Vec<Vec<OpenedSst>>,
+    levels: Vec<Vec<Arc<OpenedSst>>>,
+    l1_has_overlap: bool,
     blob_files: BTreeMap<u64, BlobFileMeta>,
-    all_range_dels: Vec<RangeTombstone>,
+    sst_range_dels: FragmentedRangeTombstones,
+    memtable_range_dels: FragmentedRangeTombstones,
     next_epoch: u64,
 }
 
 impl ColumnFamilyEngine {
-    fn rebuild_range_dels(&mut self) {
-        self.all_range_dels.clear();
-        self.all_range_dels
-            .extend(self.memtable.range_dels.iter().cloned());
+    fn rebuild_sst_range_dels(&mut self) {
+        let mut raw = Vec::new();
         for lvl in &self.levels {
             for sst in lvl {
-                self.all_range_dels
-                    .extend(sst.reader.range_dels.iter().cloned());
+                raw.extend(sst.reader.range_dels.iter().cloned());
             }
         }
+        self.sst_range_dels = FragmentedRangeTombstones::from_tombstones(raw);
+    }
+
+    fn rebuild_memtable_range_dels(&mut self) {
+        self.memtable_range_dels =
+            FragmentedRangeTombstones::from_tombstones(self.memtable.range_dels.iter().cloned());
+    }
+
+    fn rebuild_all_range_dels(&mut self) {
+        self.rebuild_sst_range_dels();
+        self.rebuild_memtable_range_dels();
+    }
+
+    fn refresh_l1_overlap(&mut self) {
+        self.l1_has_overlap = self.levels.get(1).is_some_and(|l1| level_has_overlap(l1));
+    }
+
+    #[inline]
+    fn max_covering_seqno(&self, user_key: &[u8]) -> Option<u64> {
+        self.sst_range_dels
+            .max_covering_seqno(user_key)
+            .max(self.memtable_range_dels.max_covering_seqno(user_key))
+    }
+
+    fn has_any_range_dels(&self) -> bool {
+        !self.sst_range_dels.is_empty() || !self.memtable_range_dels.is_empty()
     }
 
     fn live_blob_file_size(&self) -> u64 {
@@ -118,13 +142,46 @@ impl ColumnFamilyEngine {
     }
 }
 
-pub struct Db {
-    dir: PathBuf,
-    memory: bool,
-    read_only: bool,
-    _lock_file: Option<File>,
-    manifest_name: String,
-    next_file_number: u64,
+fn is_range_del_sentinel(k: &InternalKey) -> bool {
+    k.seqno == crate::keys::MAX_SEQUENCE_NUMBER && k.value_type == ValueType::RangeDeletion
+}
+
+fn sst_contains_user_key(meta: &SstFileMeta, key: &[u8]) -> bool {
+    if key < meta.smallest.user_key.as_slice() {
+        return false;
+    }
+    if is_range_del_sentinel(&meta.largest) {
+        key < meta.largest.user_key.as_slice()
+    } else {
+        key <= meta.largest.user_key.as_slice()
+    }
+}
+
+fn sst_bounds_overlap(a: &SstFileMeta, b: &SstFileMeta) -> bool {
+    let a_before_b_end = if is_range_del_sentinel(&b.largest) {
+        a.smallest.user_key < b.largest.user_key
+    } else {
+        a.smallest.user_key <= b.largest.user_key
+    };
+    let b_before_a_end = if is_range_del_sentinel(&a.largest) {
+        b.smallest.user_key < a.largest.user_key
+    } else {
+        b.smallest.user_key <= a.largest.user_key
+    };
+    a_before_b_end && b_before_a_end
+}
+
+fn level_has_overlap(lvl: &[Arc<OpenedSst>]) -> bool {
+    lvl.windows(2)
+        .any(|w| sst_bounds_overlap(&w[0].meta, &w[1].meta))
+}
+
+fn level_is_strictly_disjoint(lvl: &[Arc<OpenedSst>]) -> bool {
+    lvl.windows(2)
+        .all(|w| !sst_bounds_overlap(&w[0].meta, &w[1].meta))
+}
+
+struct DbState {
     last_sequence: u64,
     active_wal_number: u64,
     active_wal_dir_synced: bool,
@@ -132,14 +189,57 @@ pub struct Db {
     unsynced_live_wals: BTreeSet<u64>,
     wal_writer: Option<LogWriter<BufWriter<HookedFile>>>,
     write_poisoned: Option<String>,
-    wal_recovery_corruption: Option<String>,
     cfs: BTreeMap<String, ColumnFamilyEngine>,
+}
+
+impl DbState {
+    fn check_writable(&self, read_only: bool) -> Result<()> {
+        if read_only {
+            return Err(Error::Unsupported("database is read-only".into()));
+        }
+        if let Some(reason) = &self.write_poisoned {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "database write path poisoned after I/O failure; reopen required: {reason}"
+            ))));
+        }
+        Ok(())
+    }
+
+    fn poison_writes(&mut self, err: &Error) {
+        if self.write_poisoned.is_none() {
+            self.write_poisoned = Some(err.to_string());
+        }
+    }
+
+    fn cf(&self, name: &str) -> Result<&ColumnFamilyEngine> {
+        self.cfs
+            .get(name)
+            .ok_or_else(|| Error::NotFound(format!("column family {name:?} not found")))
+    }
+}
+
+/// Interior-synchronized RocksDB 10.x-compatible database handle.
+///
+/// Lock hierarchy (always acquire in this order, never reverse):
+/// `compact_lock` -> `write_lock` -> `state` -> `blob_readers`.
+pub struct Db {
+    dir: PathBuf,
+    memory: bool,
+    read_only: bool,
+    _lock_file: Option<File>,
+    manifest_name: String,
+    next_file_number: AtomicU64,
+    wal_recovery_corruption: Option<String>,
     cf_id_to_name: HashMap<u32, String>,
+    compact_lock: Mutex<()>,
+    write_lock: Mutex<()>,
+    state: RwLock<DbState>,
     blob_readers: Mutex<HashMap<u64, Arc<BlobFileReader>>>,
-    write_buffer_bytes: usize,
-    blob_file_size: u64,
-    target_sst_bytes: usize,
-    sync_on_flush: bool,
+    write_buffer_bytes: AtomicUsize,
+    blob_file_size: AtomicU64,
+    target_sst_bytes: AtomicUsize,
+    sync_on_flush: AtomicBool,
+    cancel_compaction: AtomicBool,
 }
 
 impl Db {
@@ -169,8 +269,10 @@ impl Db {
                     memtable: MemTable::default(),
                     memtable_bytes: 0,
                     levels: (0..7).map(|_| Vec::new()).collect(),
+                    l1_has_overlap: false,
                     blob_files: BTreeMap::new(),
-                    all_range_dels: Vec::new(),
+                    sst_range_dels: FragmentedRangeTombstones::default(),
+                    memtable_range_dels: FragmentedRangeTombstones::default(),
                     next_epoch: 1,
                 },
             );
@@ -185,65 +287,79 @@ impl Db {
             read_only: false,
             _lock_file: None,
             manifest_name: String::new(),
-            next_file_number: 1,
-            last_sequence: 0,
-            active_wal_number: 0,
-            active_wal_dir_synced: true,
-            live_wals: Vec::new(),
-            unsynced_live_wals: BTreeSet::new(),
-            wal_writer: None,
-            write_poisoned: None,
+            next_file_number: AtomicU64::new(1),
             wal_recovery_corruption: None,
-            cfs,
             cf_id_to_name,
+            compact_lock: Mutex::new(()),
+            write_lock: Mutex::new(()),
+            state: RwLock::new(DbState {
+                last_sequence: 0,
+                active_wal_number: 0,
+                active_wal_dir_synced: true,
+                live_wals: Vec::new(),
+                unsynced_live_wals: BTreeSet::new(),
+                wal_writer: None,
+                write_poisoned: None,
+                cfs,
+            }),
             blob_readers: Mutex::new(HashMap::new()),
-            write_buffer_bytes: DEFAULT_WRITE_BUFFER_BYTES,
-            blob_file_size: DEFAULT_BLOB_FILE_SIZE,
-            target_sst_bytes: DEFAULT_TARGET_L1_SST_BYTES,
-            sync_on_flush: true,
+            write_buffer_bytes: AtomicUsize::new(DEFAULT_WRITE_BUFFER_BYTES),
+            blob_file_size: AtomicU64::new(DEFAULT_BLOB_FILE_SIZE),
+            target_sst_bytes: AtomicUsize::new(DEFAULT_TARGET_L1_SST_BYTES),
+            sync_on_flush: AtomicBool::new(true),
+            cancel_compaction: AtomicBool::new(false),
         })
     }
 
-    pub fn set_blob_file_size(&mut self, bytes: u64) {
-        self.blob_file_size = bytes.max(64 * 1024);
+    pub fn set_blob_file_size(&self, bytes: u64) {
+        self.blob_file_size
+            .store(bytes.max(64 * 1024), Ordering::Relaxed);
     }
 
-    pub fn set_write_buffer_size(&mut self, bytes: usize) {
-        self.write_buffer_bytes = bytes.max(64 * 1024);
+    pub fn set_write_buffer_size(&self, bytes: usize) {
+        self.write_buffer_bytes
+            .store(bytes.max(64 * 1024), Ordering::Relaxed);
     }
 
     /// Sets the target raw payload size per non-overlapping L1 SST file.
-    pub fn set_target_sst_size(&mut self, bytes: usize) {
-        self.target_sst_bytes = bytes.max(4 * 1024);
+    pub fn set_target_sst_size(&self, bytes: usize) {
+        self.target_sst_bytes
+            .store(bytes.max(4 * 1024), Ordering::Relaxed);
     }
 
     /// Controls whether routine memtable flushes and compactions invoke `sync_data()`
     /// (which issues `F_FULLFSYNC` on macOS). Explicit `flush_wal(true)` always syncs.
-    pub fn set_sync_on_flush(&mut self, sync: bool) {
-        self.sync_on_flush = sync;
+    pub fn set_sync_on_flush(&self, sync: bool) {
+        self.sync_on_flush.store(sync, Ordering::Relaxed);
     }
 
-    fn check_writable(&self) -> Result<()> {
-        if self.read_only {
-            return Err(Error::Unsupported("database is read-only".into()));
-        }
-        if let Some(reason) = &self.write_poisoned {
-            return Err(Error::Io(std::io::Error::other(format!(
-                "database write path poisoned after I/O failure; reopen required: {reason}"
-            ))));
-        }
-        Ok(())
+    /// Signals any in-flight compaction to stop cooperatively at the next checkpoint
+    /// without poisoning writes or modifying MANIFEST.
+    pub fn cancel_compaction(&self) {
+        self.cancel_compaction.store(true, Ordering::Release);
     }
 
-    fn poison_writes(&mut self, err: &Error) {
-        if self.write_poisoned.is_none() {
-            self.write_poisoned = Some(err.to_string());
-        }
+    fn is_compaction_cancelled(&self) -> bool {
+        self.cancel_compaction.load(Ordering::Acquire)
     }
 
-    fn run_or_poison<T>(&mut self, res: Result<T>) -> Result<T> {
+    fn compaction_cancelled_err() -> Error {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "compaction cancelled",
+        ))
+    }
+
+    fn alloc_file_number(&self) -> u64 {
+        self.next_file_number.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn poison_on_err<T>(&self, res: Result<T>) -> Result<T> {
         if let Err(ref err) = res {
-            self.poison_writes(err);
+            self.state
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .poison_writes(err);
         }
         res
     }
@@ -351,11 +467,11 @@ impl Db {
                         next_file_number = meta.number + 1;
                     }
                     let sst_path = dir.join(format!("{:06}.sst", meta.number));
-                    let reader = SstReader::open(&sst_path)?;
-                    opened.push(OpenedSst {
+                    let reader = Arc::new(SstReader::open(&sst_path)?);
+                    opened.push(Arc::new(OpenedSst {
                         meta: meta.clone(),
                         reader,
-                    });
+                    }));
                 }
                 opened_levels.push(opened);
             }
@@ -365,16 +481,19 @@ impl Db {
                 }
             }
 
-            let engine = ColumnFamilyEngine {
+            let mut engine = ColumnFamilyEngine {
                 id: cf_state.id,
                 log_number: cf_state.log_number,
                 memtable: MemTable::default(),
                 memtable_bytes: 0,
                 levels: opened_levels,
+                l1_has_overlap: false,
                 blob_files: cf_state.blob_files.clone(),
-                all_range_dels: Vec::new(),
+                sst_range_dels: FragmentedRangeTombstones::default(),
+                memtable_range_dels: FragmentedRangeTombstones::default(),
                 next_epoch: max_epoch + 1,
             };
+            engine.refresh_l1_overlap();
             cf_id_to_name.insert(cf_state.id, cf_state.name.clone());
             cfs.insert(cf_state.name.clone(), engine);
         }
@@ -454,19 +573,14 @@ impl Db {
                 memtable_bytes += rdel.start.len() + rdel.end.len() + 8;
             }
             cf.memtable_bytes = memtable_bytes;
-            cf.rebuild_range_dels();
+            cf.rebuild_all_range_dels();
         }
 
         // Open a fresh WAL file for new writes when read-write.
-        // - If WAL point-in-time recovery stopped on corruption: durably flush recovered
-        //   memtables to SST/blobs, advance every CF's manifest log_number past the corrupt
-        //   and any later WALs, retire only those WALs, and never delete SST/blob files.
-        // - Otherwise: repair any torn tail on the newest WAL before it becomes an older WAL,
-        //   open the new WAL, and clean up orphaned files.
         let (active_wal_number, live_wals, unsynced_live_wals, wal_writer) = if read_only {
             (0, Vec::new(), BTreeSet::new(), None)
         } else if wal_recovery_corruption.is_some() {
-            let mut flushed_by_cf: Vec<(String, FlushedMemtable, SstReader)> = Vec::new();
+            let mut flushed_by_cf: Vec<(String, FlushedMemtable, Arc<SstReader>)> = Vec::new();
             for (cf_name, cf) in &cfs {
                 if cf.memtable.entries.is_empty() && cf.memtable.range_dels.is_empty() {
                     continue;
@@ -477,6 +591,8 @@ impl Db {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
+                let mem_rdels =
+                    FragmentedRangeTombstones::from_tombstones(cf.memtable.range_dels.clone());
                 let flushed = write_memtable_files(
                     dir,
                     &mut next_file_number,
@@ -486,10 +602,10 @@ impl Db {
                     cf_name,
                     cf.next_epoch,
                     entries,
-                    &cf.memtable.range_dels,
+                    mem_rdels.spans(),
                 )?;
                 let sst_path = dir.join(format!("{:06}.sst", flushed.sst_meta.number));
-                let reader = SstReader::open(&sst_path)?;
+                let reader = Arc::new(SstReader::open(&sst_path)?);
                 flushed_by_cf.push((cf_name.clone(), flushed, reader));
             }
 
@@ -548,10 +664,10 @@ impl Db {
                     }
                     cf.levels[0].insert(
                         0,
-                        OpenedSst {
+                        Arc::new(OpenedSst {
                             meta: flushed.sst_meta,
                             reader,
-                        },
+                        }),
                     );
                     for bs in flushed.finished_blobs {
                         cf.blob_files.insert(
@@ -565,7 +681,7 @@ impl Db {
                             },
                         );
                     }
-                    cf.rebuild_range_dels();
+                    cf.rebuild_all_range_dels();
                 }
             }
             for cf in cfs.values_mut() {
@@ -573,7 +689,6 @@ impl Db {
             }
 
             // Retire only the obsolete WALs strictly after MANIFEST + SSTs are durable.
-            // Never delete SST or blob files during WAL-corruption recovery.
             for (old_wal_num, old_wal_path) in &wal_files {
                 if *old_wal_num < wal_num {
                     let _ = fs_ops::remove_file(old_wal_path, IoTarget::Wal);
@@ -635,22 +750,27 @@ impl Db {
             read_only,
             _lock_file: lock_file,
             manifest_name,
-            next_file_number,
-            last_sequence,
-            active_wal_number,
-            active_wal_dir_synced: true,
-            live_wals,
-            unsynced_live_wals,
-            wal_writer,
-            write_poisoned: None,
+            next_file_number: AtomicU64::new(next_file_number),
             wal_recovery_corruption,
-            cfs,
             cf_id_to_name,
+            compact_lock: Mutex::new(()),
+            write_lock: Mutex::new(()),
+            state: RwLock::new(DbState {
+                last_sequence,
+                active_wal_number,
+                active_wal_dir_synced: true,
+                live_wals,
+                unsynced_live_wals,
+                wal_writer,
+                write_poisoned: None,
+                cfs,
+            }),
             blob_readers: Mutex::new(HashMap::new()),
-            write_buffer_bytes: DEFAULT_WRITE_BUFFER_BYTES,
-            blob_file_size: DEFAULT_BLOB_FILE_SIZE,
-            target_sst_bytes: DEFAULT_TARGET_L1_SST_BYTES,
-            sync_on_flush: true,
+            write_buffer_bytes: AtomicUsize::new(DEFAULT_WRITE_BUFFER_BYTES),
+            blob_file_size: AtomicU64::new(DEFAULT_BLOB_FILE_SIZE),
+            target_sst_bytes: AtomicUsize::new(DEFAULT_TARGET_L1_SST_BYTES),
+            sync_on_flush: AtomicBool::new(true),
+            cancel_compaction: AtomicBool::new(false),
         })
     }
 
@@ -661,23 +781,38 @@ impl Db {
     }
 
     pub fn cf_id(&self, cf_name: &str) -> Result<u32> {
-        Ok(self.cf(cf_name)?.id)
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Ok(state.cf(cf_name)?.id)
     }
 
     /// Number of L0 SST files currently in `cf_name` (useful for diagnostics/tests).
     pub fn l0_file_count(&self, cf_name: &str) -> Result<usize> {
-        Ok(self.cf(cf_name)?.levels.first().map_or(0, Vec::len))
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Ok(state.cf(cf_name)?.levels.first().map_or(0, Vec::len))
     }
 
     /// Number of L1 SST files currently in `cf_name` (useful for diagnostics/tests).
     pub fn l1_file_count(&self, cf_name: &str) -> Result<usize> {
-        Ok(self.cf(cf_name)?.levels.get(1).map_or(0, Vec::len))
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Ok(state.cf(cf_name)?.levels.get(1).map_or(0, Vec::len))
+    }
+
+    /// Total raw range-tombstone entries stored across all SSTs in `cf_name` (diagnostics/tests).
+    pub fn total_sst_range_tombstone_count(&self, cf_name: &str) -> Result<usize> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let cf = state.cf(cf_name)?;
+        Ok(cf
+            .levels
+            .iter()
+            .flat_map(|lvl| lvl.iter())
+            .map(|sst| sst.reader.range_dels.len())
+            .sum())
     }
 
     pub fn live_blob_file_size(&self, cf_name: &str) -> Result<u64> {
-        let cf = self.cf(cf_name)?;
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let cf = state.cf(cf_name)?;
         if self.memory {
-            // In memory mode, sum live >= MIN_BLOB_SIZE values currently held in RAM.
             let mut latest: BTreeMap<&[u8], (u64, &MemValue)> = BTreeMap::new();
             for (ik, mv) in &cf.memtable.entries {
                 latest
@@ -689,10 +824,15 @@ impl Db {
                     })
                     .or_insert((ik.seqno, mv));
             }
+            let mut sst_cur = cf.sst_range_dels.cursor();
+            let mut mem_cur = cf.memtable_range_dels.cursor();
             let total: u64 = latest
                 .into_iter()
                 .filter_map(|(k, (seq, mv))| {
-                    if max_covering_seqno(&cf.all_range_dels, k).is_some_and(|t| t >= seq) {
+                    let tomb = sst_cur
+                        .max_covering_seqno(k)
+                        .max(mem_cur.max_covering_seqno(k));
+                    if tomb.is_some_and(|t| t >= seq) {
                         return None;
                     }
                     match mv {
@@ -709,111 +849,140 @@ impl Db {
     }
 
     pub fn live_blob_file_garbage_size(&self, cf_name: &str) -> Result<u64> {
-        Ok(self.cf(cf_name)?.live_blob_file_garbage_size())
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Ok(state.cf(cf_name)?.live_blob_file_garbage_size())
     }
 
-    pub fn write_batch(&mut self, batch: &WriteBatch, disable_wal: bool) -> Result<()> {
-        self.check_writable()?;
-        if batch.is_empty() {
-            return Ok(());
-        }
-
-        let first_seq = self.last_sequence + 1;
-        if !disable_wal && !self.memory {
-            let Some(w) = self.wal_writer.as_mut() else {
-                let err = Error::Io(std::io::Error::other(
-                    "WAL writer missing on writable disk database",
-                ));
-                self.poison_writes(&err);
-                return Err(err);
-            };
-            let encoded = wal::encode_write_batch(first_seq, &batch.ops);
-            if let Err(err) = w.add_record(&encoded).and_then(|()| w.flush()) {
-                self.poison_writes(&err);
-                return Err(err);
-            }
-            self.unsynced_live_wals.insert(self.active_wal_number);
-        }
-
-        let mut seq = first_seq;
-        let mut cfs_to_flush: Vec<String> = Vec::new();
-        for op in &batch.ops {
-            let cf_id = match op {
-                BatchOp::Put { cf_id, .. }
-                | BatchOp::Delete { cf_id, .. }
-                | BatchOp::DeleteRange { cf_id, .. } => *cf_id,
-            };
-            let cf_name = self
-                .cf_id_to_name
-                .get(&cf_id)
-                .ok_or_else(|| Error::NotFound(format!("unknown cf id {cf_id}")))?
-                .clone();
-            let cf = self.cfs.get_mut(&cf_name).unwrap();
-            match op {
-                BatchOp::Put { key, value, .. } => {
-                    cf.memtable_bytes += key.len() + 8 + value.len();
-                    cf.memtable.entries.insert(
-                        InternalKey::new(key.clone(), seq, ValueType::Value),
-                        MemValue::Value(value.clone()),
-                    );
+    pub fn write_batch(&self, batch: &WriteBatch, disable_wal: bool) -> Result<()> {
+        let mut l0_to_compact: Vec<String> = Vec::new();
+        {
+            let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cfs_to_flush = {
+                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                state.check_writable(self.read_only)?;
+                if batch.is_empty() {
+                    return Ok(());
                 }
-                BatchOp::Delete { key, .. } => {
-                    cf.memtable_bytes += key.len() + 8;
-                    cf.memtable.entries.insert(
-                        InternalKey::new(key.clone(), seq, ValueType::Deletion),
-                        MemValue::Deletion,
-                    );
-                }
-                BatchOp::DeleteRange { start, end, .. } => {
-                    cf.memtable_bytes += start.len() + end.len() + 8;
-                    let rdel = RangeTombstone {
-                        start: start.clone(),
-                        end: end.clone(),
-                        seqno: seq,
+
+                let first_seq = state.last_sequence + 1;
+                if !disable_wal && !self.memory {
+                    let Some(w) = state.wal_writer.as_mut() else {
+                        let err = Error::Io(std::io::Error::other(
+                            "WAL writer missing on writable disk database",
+                        ));
+                        state.poison_writes(&err);
+                        return Err(err);
                     };
-                    cf.memtable.range_dels.push(rdel.clone());
-                    cf.all_range_dels.push(rdel);
+                    let encoded = wal::encode_write_batch(first_seq, &batch.ops);
+                    if let Err(err) = w.add_record(&encoded).and_then(|()| w.flush()) {
+                        state.poison_writes(&err);
+                        return Err(err);
+                    }
+                    let active_wal = state.active_wal_number;
+                    state.unsynced_live_wals.insert(active_wal);
+                }
+
+                let write_buffer_bytes = self.write_buffer_bytes.load(Ordering::Relaxed);
+                let mut seq = first_seq;
+                let mut cfs_to_flush: Vec<String> = Vec::new();
+                let mut cfs_with_rdel: Vec<String> = Vec::new();
+                for op in &batch.ops {
+                    let cf_id = match op {
+                        BatchOp::Put { cf_id, .. }
+                        | BatchOp::Delete { cf_id, .. }
+                        | BatchOp::DeleteRange { cf_id, .. } => *cf_id,
+                    };
+                    let cf_name = self
+                        .cf_id_to_name
+                        .get(&cf_id)
+                        .ok_or_else(|| Error::NotFound(format!("unknown cf id {cf_id}")))?
+                        .clone();
+                    let cf = state.cfs.get_mut(&cf_name).unwrap();
+                    match op {
+                        BatchOp::Put { key, value, .. } => {
+                            cf.memtable_bytes += key.len() + 8 + value.len();
+                            cf.memtable.entries.insert(
+                                InternalKey::new(key.clone(), seq, ValueType::Value),
+                                MemValue::Value(value.clone()),
+                            );
+                        }
+                        BatchOp::Delete { key, .. } => {
+                            cf.memtable_bytes += key.len() + 8;
+                            cf.memtable.entries.insert(
+                                InternalKey::new(key.clone(), seq, ValueType::Deletion),
+                                MemValue::Deletion,
+                            );
+                        }
+                        BatchOp::DeleteRange { start, end, .. } => {
+                            cf.memtable_bytes += start.len() + end.len() + 8;
+                            cf.memtable.range_dels.push(RangeTombstone {
+                                start: start.clone(),
+                                end: end.clone(),
+                                seqno: seq,
+                            });
+                            if !cfs_with_rdel.contains(&cf_name) {
+                                cfs_with_rdel.push(cf_name.clone());
+                            }
+                        }
+                    }
+                    if cf.memtable_bytes >= write_buffer_bytes && !cfs_to_flush.contains(&cf_name) {
+                        cfs_to_flush.push(cf_name);
+                    }
+                    seq += 1;
+                }
+                for cf_name in cfs_with_rdel {
+                    if let Some(cf) = state.cfs.get_mut(&cf_name) {
+                        cf.rebuild_memtable_range_dels();
+                    }
+                }
+                state.last_sequence = seq - 1;
+                cfs_to_flush
+            };
+
+            if !self.memory {
+                for cf_name in cfs_to_flush {
+                    if self.flush_cf_with_write_lock(&cf_name)? {
+                        l0_to_compact.push(cf_name);
+                    }
                 }
             }
-            if cf.memtable_bytes >= self.write_buffer_bytes && !cfs_to_flush.contains(&cf_name) {
-                cfs_to_flush.push(cf_name);
-            }
-            seq += 1;
         }
-        self.last_sequence = seq - 1;
 
-        if !self.memory {
-            for cf_name in cfs_to_flush {
-                self.flush_cf(&cf_name)?;
-            }
+        // Run incremental L0->L1 merge outside `write_lock` so lock hierarchy stays
+        // `compact_lock` -> `write_lock` -> `state`.
+        for cf_name in l0_to_compact {
+            self.try_compact_l0_to_l1(&cf_name)?;
         }
         Ok(())
     }
 
-    pub fn flush_wal(&mut self, sync: bool) -> Result<()> {
+    pub fn flush_wal(&self, sync: bool) -> Result<()> {
         if self.read_only || self.memory {
             return Ok(());
         }
-        self.check_writable()?;
-        let Some(w) = self.wal_writer.as_mut() else {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.check_writable(self.read_only)?;
+        let Some(w) = state.wal_writer.as_mut() else {
             let err = Error::Io(std::io::Error::other(
                 "WAL writer missing on writable disk database",
             ));
-            self.poison_writes(&err);
+            state.poison_writes(&err);
             return Err(err);
         };
         if let Err(err) = w.flush() {
-            self.poison_writes(&err);
+            state.poison_writes(&err);
             return Err(err);
         }
         if sync {
             if let Err(err) = w.get_ref().get_ref().sync_data().map_err(Error::from) {
-                self.poison_writes(&err);
+                state.poison_writes(&err);
                 return Err(err);
             }
-            self.unsynced_live_wals.remove(&self.active_wal_number);
+            let active_wal = state.active_wal_number;
+            state.unsynced_live_wals.remove(&active_wal);
             // Sync any still-live prior WAL files retained for other column families.
-            let prior_wals: Vec<u64> = self.unsynced_live_wals.iter().copied().collect();
+            let prior_wals: Vec<u64> = state.unsynced_live_wals.iter().copied().collect();
             for wal_num in prior_wals {
                 let wal_path = self.dir.join(format!("{wal_num:06}.log"));
                 let sync_res = OpenOptions::new()
@@ -822,17 +991,17 @@ impl Db {
                     .and_then(|f| fs_ops::sync_data(&f, &wal_path, IoTarget::Wal))
                     .map_err(Error::from);
                 if let Err(err) = sync_res {
-                    self.poison_writes(&err);
+                    state.poison_writes(&err);
                     return Err(err);
                 }
-                self.unsynced_live_wals.remove(&wal_num);
+                state.unsynced_live_wals.remove(&wal_num);
             }
-            if !self.active_wal_dir_synced {
+            if !state.active_wal_dir_synced {
                 if let Err(err) = manifest_writer::sync_dir(&self.dir) {
-                    self.poison_writes(&err);
+                    state.poison_writes(&err);
                     return Err(err);
                 }
-                self.active_wal_dir_synced = true;
+                state.active_wal_dir_synced = true;
             }
         }
         Ok(())
@@ -840,15 +1009,36 @@ impl Db {
 
     /// Flushes the column family's memtable into a format-v6 L0 SST + integrated `.blob` file,
     /// commits to `MANIFEST`, and rotates the WAL.
-    pub fn flush_cf(&mut self, cf_name: &str) -> Result<()> {
-        self.check_writable()?;
-        if self.memory {
-            return Ok(());
+    pub fn flush_cf(&self, cf_name: &str) -> Result<()> {
+        let should_compact_l0 = {
+            let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.flush_cf_with_write_lock(cf_name)?
+        };
+        if should_compact_l0 {
+            self.try_compact_l0_to_l1(cf_name)?;
         }
+        Ok(())
+    }
+
+    fn flush_cf_without_l0_compact(&self, cf_name: &str) -> Result<()> {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.flush_cf_with_write_lock(cf_name)?;
+        Ok(())
+    }
+
+    /// Flushes `cf_name` while the caller holds `self.write_lock`. Releases `self.state` while
+    /// writing SST/blob outputs so concurrent readers are not blocked on disk I/O.
+    /// Returns `true` if L0 reached `L0_COMPACTION_TRIGGER`.
+    fn flush_cf_with_write_lock(&self, cf_name: &str) -> Result<bool> {
         let (cf_id, mem_entries, mem_rdels, epoch) = {
-            let cf = self.cf(cf_name)?;
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            state.check_writable(self.read_only)?;
+            if self.memory {
+                return Ok(false);
+            }
+            let cf = state.cf(cf_name)?;
             if cf.memtable.entries.is_empty() && cf.memtable.range_dels.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             let entries: Vec<(InternalKey, MemValue)> = cf
                 .memtable
@@ -856,19 +1046,17 @@ impl Db {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            (
-                cf.id,
-                entries,
-                cf.memtable.range_dels.clone(),
-                cf.next_epoch,
-            )
+            let rdels = cf.memtable_range_dels.spans().to_vec();
+            (cf.id, entries, rdels, cf.next_epoch)
         };
 
-        let write_res = write_memtable_files(
+        let sync_on_flush = self.sync_on_flush.load(Ordering::Relaxed);
+        let blob_file_size = self.blob_file_size.load(Ordering::Relaxed);
+        let write_res = write_memtable_files_atomic(
             &self.dir,
-            &mut self.next_file_number,
-            self.blob_file_size,
-            self.sync_on_flush,
+            &self.next_file_number,
+            blob_file_size,
+            sync_on_flush,
             cf_id,
             cf_name,
             epoch,
@@ -878,371 +1066,507 @@ impl Db {
         let FlushedMemtable {
             sst_meta,
             finished_blobs,
-        } = self.run_or_poison(write_res)?;
+        } = self.poison_on_err(write_res)?;
         let sst_num = sst_meta.number;
 
-        // Flush and (when `sync_on_flush` is enabled) sync the outgoing WAL and any other
-        // still-live unsynced WALs BEFORE creating the replacement WAL file or committing
-        // MANIFEST, so every older WAL is whole on disk before any newer WAL exists.
-        if let Some(w) = self.wal_writer.as_mut() {
-            if let Err(err) = w.flush() {
-                self.poison_writes(&err);
+        // Open the newly written SST before publishing its MANIFEST edit (still outside state lock).
+        let reader = Arc::new(SstReader::open(
+            &self.dir.join(format!("{sst_num:06}.sst")),
+        )?);
+
+        let obsolete_wals: Vec<u64> = {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            state.check_writable(self.read_only)?;
+
+            // Flush and (when `sync_on_flush` is enabled) sync the outgoing WAL and any other
+            // still-live unsynced WALs BEFORE creating the replacement WAL file or committing
+            // MANIFEST, so every older WAL is whole on disk before any newer WAL exists.
+            if let Some(w) = state.wal_writer.as_mut() {
+                if let Err(err) = w.flush() {
+                    state.poison_writes(&err);
+                    return Err(err);
+                }
+                if sync_on_flush {
+                    if let Err(err) = w.get_ref().get_ref().sync_data().map_err(Error::from) {
+                        state.poison_writes(&err);
+                        return Err(err);
+                    }
+                    let active_wal = state.active_wal_number;
+                    state.unsynced_live_wals.remove(&active_wal);
+                }
+            }
+            if sync_on_flush {
+                let prior_wals: Vec<u64> = state.unsynced_live_wals.iter().copied().collect();
+                for wal_num in prior_wals {
+                    let wal_path = self.dir.join(format!("{wal_num:06}.log"));
+                    let sync_res = OpenOptions::new()
+                        .write(true)
+                        .open(&wal_path)
+                        .and_then(|f| fs_ops::sync_data(&f, &wal_path, IoTarget::Wal))
+                        .map_err(Error::from);
+                    if let Err(err) = sync_res {
+                        state.poison_writes(&err);
+                        return Err(err);
+                    }
+                    state.unsynced_live_wals.remove(&wal_num);
+                }
+            }
+
+            // Create the replacement WAL file before syncing directory entries, but do not
+            // install it into `state.wal_writer` until the MANIFEST edit is durably published.
+            let new_wal_num = self.alloc_file_number();
+            let new_wal_path = self.dir.join(format!("{new_wal_num:06}.log"));
+            let new_wal_file = HookedFile::new(
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&new_wal_path)?,
+                &new_wal_path,
+                IoTarget::Wal,
+            );
+            // Sync directory entries for the new blob, SST, and WAL files before MANIFEST references them.
+            if sync_on_flush && let Err(err) = manifest_writer::sync_dir(&self.dir) {
+                state.poison_writes(&err);
                 return Err(err);
             }
-            if self.sync_on_flush {
-                if let Err(err) = w.get_ref().get_ref().sync_data().map_err(Error::from) {
-                    self.poison_writes(&err);
-                    return Err(err);
-                }
-                self.unsynced_live_wals.remove(&self.active_wal_number);
-            }
-        }
-        if self.sync_on_flush {
-            let prior_wals: Vec<u64> = self.unsynced_live_wals.iter().copied().collect();
-            for wal_num in prior_wals {
-                let wal_path = self.dir.join(format!("{wal_num:06}.log"));
-                let sync_res = OpenOptions::new()
-                    .write(true)
-                    .open(&wal_path)
-                    .and_then(|f| fs_ops::sync_data(&f, &wal_path, IoTarget::Wal))
-                    .map_err(Error::from);
-                if let Err(err) = sync_res {
-                    self.poison_writes(&err);
-                    return Err(err);
-                }
-                self.unsynced_live_wals.remove(&wal_num);
-            }
-        }
 
-        // Create the replacement WAL file before syncing directory entries, but do not
-        // install it into `self.wal_writer` until the MANIFEST edit is durably published.
-        let new_wal_num = self.next_file_number;
-        self.next_file_number += 1;
-        let new_wal_path = self.dir.join(format!("{new_wal_num:06}.log"));
-        let new_wal_file = HookedFile::new(
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&new_wal_path)?,
-            &new_wal_path,
-            IoTarget::Wal,
-        );
-        // Sync directory entries for the new blob, SST, and WAL files before MANIFEST references them.
-        if self.sync_on_flush {
-            let res = manifest_writer::sync_dir(&self.dir);
-            self.run_or_poison(res)?;
-        }
-
-        // Open the newly written SST before publishing its MANIFEST edit.
-        let reader = SstReader::open(&self.dir.join(format!("{sst_num:06}.sst")))?;
-
-        let mut edit = VersionEditBuilder {
-            column_family: cf_id,
-            log_number: Some(new_wal_num),
-            next_file_number: Some(self.next_file_number),
-            last_sequence: Some(self.last_sequence),
-            new_files: vec![sst_meta.clone()],
-            ..Default::default()
-        };
-        for bs in &finished_blobs {
-            edit.blob_additions
-                .push((bs.file_number, bs.total_blob_count, bs.total_blob_bytes));
-        }
-
-        // Advance `log_number` for any other column family whose memtable is currently empty
-        // (such as an unused `default` CF), matching RocksDB so obsolete WAL files are unlinked.
-        let mut edits = vec![edit];
-        let empty_other_cfs: Vec<(String, u32)> = self
-            .cfs
-            .iter()
-            .filter(|(name, c)| {
-                name.as_str() != cf_name
-                    && c.memtable.entries.is_empty()
-                    && c.memtable.range_dels.is_empty()
-                    && c.log_number < new_wal_num
-            })
-            .map(|(name, c)| (name.clone(), c.id))
-            .collect();
-        for (_, other_id) in &empty_other_cfs {
-            edits.push(VersionEditBuilder {
-                column_family: *other_id,
+            let mut edit = VersionEditBuilder {
+                column_family: cf_id,
                 log_number: Some(new_wal_num),
+                next_file_number: Some(self.next_file_number.load(Ordering::SeqCst)),
+                last_sequence: Some(state.last_sequence),
+                new_files: vec![sst_meta.clone()],
                 ..Default::default()
-            });
-        }
-        let manifest_res = manifest_writer::append_edits_with_sync(
-            &self.dir,
-            &self.manifest_name,
-            &edits,
-            self.sync_on_flush,
-        );
-        self.run_or_poison(manifest_res)?;
+            };
+            for bs in &finished_blobs {
+                edit.blob_additions.push((
+                    bs.file_number,
+                    bs.total_blob_count,
+                    bs.total_blob_bytes,
+                ));
+            }
 
-        // Install the replacement WAL and update in-memory state only after MANIFEST commit.
-        self.wal_writer = Some(LogWriter::new(
-            BufWriter::with_capacity(WAL_BUF_BYTES, new_wal_file),
-            0,
-        ));
-        self.active_wal_number = new_wal_num;
-        self.active_wal_dir_synced = self.sync_on_flush;
-        self.live_wals.push(new_wal_num);
+            // Advance `log_number` for any other column family whose memtable is currently empty
+            // (such as an unused `default` CF), matching RocksDB so obsolete WAL files are unlinked.
+            let mut edits = vec![edit];
+            let empty_other_cfs: Vec<(String, u32)> = state
+                .cfs
+                .iter()
+                .filter(|(name, c)| {
+                    name.as_str() != cf_name
+                        && c.memtable.entries.is_empty()
+                        && c.memtable.range_dels.is_empty()
+                        && c.log_number < new_wal_num
+                })
+                .map(|(name, c)| (name.clone(), c.id))
+                .collect();
+            for (_, other_id) in &empty_other_cfs {
+                edits.push(VersionEditBuilder {
+                    column_family: *other_id,
+                    log_number: Some(new_wal_num),
+                    ..Default::default()
+                });
+            }
+            if let Err(err) = manifest_writer::append_edits_with_sync(
+                &self.dir,
+                &self.manifest_name,
+                &edits,
+                sync_on_flush,
+            ) {
+                state.poison_writes(&err);
+                return Err(err);
+            }
 
-        let cf = self.cfs.get_mut(cf_name).unwrap();
-        cf.memtable.entries.clear();
-        cf.memtable.range_dels.clear();
-        cf.memtable_bytes = 0;
-        cf.log_number = new_wal_num;
-        cf.next_epoch += 1;
-        if cf.levels.is_empty() {
-            cf.levels.push(Vec::new());
-        }
-        cf.levels[0].insert(
-            0,
-            OpenedSst {
-                meta: sst_meta,
-                reader,
-            },
-        );
-        for bs in finished_blobs {
-            cf.blob_files.insert(
-                bs.file_number,
-                BlobFileMeta {
-                    number: bs.file_number,
-                    total_blob_count: bs.total_blob_count,
-                    total_blob_bytes: bs.total_blob_bytes,
-                    garbage_blob_count: 0,
-                    garbage_blob_bytes: 0,
-                },
+            // Install the replacement WAL and update in-memory state only after MANIFEST commit.
+            state.wal_writer = Some(LogWriter::new(
+                BufWriter::with_capacity(WAL_BUF_BYTES, new_wal_file),
+                0,
+            ));
+            state.active_wal_number = new_wal_num;
+            state.active_wal_dir_synced = sync_on_flush;
+            state.live_wals.push(new_wal_num);
+
+            let cf = state.cfs.get_mut(cf_name).unwrap();
+            cf.memtable.entries.clear();
+            cf.memtable.range_dels.clear();
+            cf.memtable_range_dels = FragmentedRangeTombstones::default();
+            cf.memtable_bytes = 0;
+            cf.log_number = new_wal_num;
+            cf.next_epoch += 1;
+            if cf.levels.is_empty() {
+                cf.levels.push(Vec::new());
+            }
+            cf.levels[0].insert(
+                0,
+                Arc::new(OpenedSst {
+                    meta: sst_meta,
+                    reader,
+                }),
             );
-        }
-        cf.rebuild_range_dels();
-        for (other_name, _) in empty_other_cfs {
-            if let Some(other) = self.cfs.get_mut(&other_name) {
-                other.log_number = new_wal_num;
+            for bs in finished_blobs {
+                cf.blob_files.insert(
+                    bs.file_number,
+                    BlobFileMeta {
+                        number: bs.file_number,
+                        total_blob_count: bs.total_blob_count,
+                        total_blob_bytes: bs.total_blob_bytes,
+                        garbage_blob_count: 0,
+                        garbage_blob_bytes: 0,
+                    },
+                );
             }
+            cf.rebuild_sst_range_dels();
+            for (other_name, _) in empty_other_cfs {
+                if let Some(other) = state.cfs.get_mut(&other_name) {
+                    other.log_number = new_wal_num;
+                }
+            }
+
+            let min_cf_log = state.cfs.values().map(|c| c.log_number).min().unwrap_or(0);
+            let mut to_unlink = Vec::new();
+            let state_ref = &mut *state;
+            let unsynced = &mut state_ref.unsynced_live_wals;
+            state_ref.live_wals.retain(|&num| {
+                if num < min_cf_log && num != new_wal_num {
+                    unsynced.remove(&num);
+                    to_unlink.push(num);
+                    false
+                } else {
+                    true
+                }
+            });
+            to_unlink
+        };
+
+        for num in obsolete_wals {
+            let _ = fs_ops::remove_file(&self.dir.join(format!("{num:06}.log")), IoTarget::Wal);
         }
 
-        // Remove all obsolete WAL files no CF still depends on without scanning the directory.
-        let min_cf_log = self.cfs.values().map(|c| c.log_number).min().unwrap_or(0);
-        let dir = &self.dir;
-        let unsynced = &mut self.unsynced_live_wals;
-        self.live_wals.retain(|&num| {
-            if num < min_cf_log && num != new_wal_num {
-                let _ = fs_ops::remove_file(&dir.join(format!("{num:06}.log")), IoTarget::Wal);
-                unsynced.remove(&num);
-                false
-            } else {
-                true
-            }
-        });
-
-        // Incremental L0 -> L1 merge when L0 fanout reaches the trigger (without relocating blobs).
-        if self.cfs.get(cf_name).is_some_and(|c| {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let should_compact = state.cfs.get(cf_name).is_some_and(|c| {
             c.levels
                 .first()
                 .is_some_and(|l0| l0.len() >= L0_COMPACTION_TRIGGER)
-        }) {
-            self.compact_l0_to_l1(cf_name)?;
-        }
+        });
+        Ok(should_compact)
+    }
 
-        Ok(())
+    fn try_compact_l0_to_l1(&self, cf_name: &str) -> Result<()> {
+        let Ok(_compact_guard) = self.compact_lock.try_lock() else {
+            return Ok(());
+        };
+        if self.is_compaction_cancelled() {
+            return Ok(());
+        }
+        // Inline L0->L1 compaction runs after the write/flush is already durably committed;
+        // cooperative cancellation must not fail the already-committed write or flush.
+        match self.compact_l0_to_l1_locked(cf_name) {
+            Err(ref err) if is_cancelled_err(err) => Ok(()),
+            res => res,
+        }
     }
 
     /// Merges all L0 SSTs with overlapping L1 SSTs into size-bounded, non-overlapping
-    /// L1 SSTs without copying live `.blob` files or rewriting unrelated key ranges.
-    fn compact_l0_to_l1(&mut self, cf_name: &str) -> Result<()> {
-        self.check_writable()?;
-        let (
-            cf_id,
-            epoch,
-            selected_l1_nums,
-            unselected_l1_starts,
-            deleted_ssts,
-            final_entries,
-            final_rdels,
-            dead_blobs,
-        ) = {
-            let cf = self.cf(cf_name)?;
+    /// L1 SSTs without copying live `.blob` files, rewriting unrelated key ranges,
+    /// materializing the full DB in RAM, or holding the `state` write lock during I/O.
+    fn compact_l0_to_l1_locked(&self, cf_name: &str) -> Result<()> {
+        let (cf_id, epoch, is_bottommost, l0_snap, l1_snap, l1_has_overlap) = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            state.check_writable(self.read_only)?;
+            let cf = state.cf(cf_name)?;
             let l0 = match cf.levels.first() {
-                Some(l) if !l.is_empty() => l,
+                Some(l) if !l.is_empty() => l.clone(),
                 _ => return Ok(()),
             };
-
+            let l1 = cf.levels.get(1).cloned().unwrap_or_default();
             let is_bottommost = cf.levels.iter().skip(2).all(Vec::is_empty);
-
-            let mut deleted_ssts: Vec<(u32, u64)> = Vec::new();
-            let mut by_user_key: VersionsByUserKey = BTreeMap::new();
-            let mut merged_rdels: Vec<RangeTombstone> = Vec::new();
-            let mut l0_rdels: Vec<RangeTombstone> = Vec::new();
-
-            // Read the small L0 SSTs first so L1 selection checks actual L0 keys
-            // and range tombstones rather than coarse `[smallest..largest]` bounds.
-            // A single L0 SST that touches both metadata near key 0 and a video
-            // core near the end of the keyspace would otherwise bridge across and
-            // rewrite every untouched L1 shard in between.
-            for sst in l0 {
-                deleted_ssts.push((0, sst.meta.number));
-                l0_rdels.extend(sst.reader.range_dels.iter().cloned());
-                merged_rdels.extend(sst.reader.range_dels.iter().cloned());
-                sst.reader.for_each_entry(|ikey, val| {
-                    let parsed = ParsedInternalKey::parse(&ikey)?;
-                    by_user_key
-                        .entry(parsed.user_key.to_vec())
-                        .or_default()
-                        .push((parsed.seqno, parsed.value_type, val));
-                    Ok(())
-                })?;
-            }
-
-            // Select only L1 SSTs that contain at least one actual L0 key or
-            // overlap an L0 range tombstone `[start, end)`.
-            let mut selected_l1_nums: HashSet<u64> = HashSet::new();
-            let mut unselected_l1_starts: Vec<Vec<u8>> = Vec::new();
-            if let Some(l1) = cf.levels.get(1) {
-                for sst in l1 {
-                    let s_lo = sst.meta.smallest.user_key.as_slice();
-                    let s_hi = sst.meta.largest.user_key.as_slice();
-                    let key_hit = by_user_key
-                        .range::<[u8], _>((Bound::Included(s_lo), Bound::Included(s_hi)))
-                        .next()
-                        .is_some();
-                    let rdel_hit = l0_rdels
-                        .iter()
-                        .any(|rd| s_hi >= rd.start.as_slice() && s_lo < rd.end.as_slice());
-                    if key_hit || rdel_hit {
-                        selected_l1_nums.insert(sst.meta.number);
-                    } else {
-                        unselected_l1_starts.push(s_lo.to_vec());
-                    }
-                }
-            }
-            unselected_l1_starts.sort();
-
-            if let Some(l1) = cf.levels.get(1) {
-                for sst in l1 {
-                    if !selected_l1_nums.contains(&sst.meta.number) {
-                        continue;
-                    }
-                    deleted_ssts.push((1, sst.meta.number));
-                    merged_rdels.extend(sst.reader.range_dels.iter().cloned());
-                    sst.reader.for_each_entry(|ikey, val| {
-                        let parsed = ParsedInternalKey::parse(&ikey)?;
-                        by_user_key
-                            .entry(parsed.user_key.to_vec())
-                            .or_default()
-                            .push((parsed.seqno, parsed.value_type, val));
-                        Ok(())
-                    })?;
-                }
-            }
-
-            let mut final_entries: Vec<(InternalKey, Vec<u8>)> = Vec::new();
-            let mut dead_blobs: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-
-            for (ukey, mut versions) in by_user_key {
-                versions.sort_by_key(|v| std::cmp::Reverse(v.0));
-                let tomb_seq = max_covering_seqno(&merged_rdels, &ukey);
-                let mut kept_newest = false;
-
-                for (seq, vtype, raw) in versions {
-                    let covered = tomb_seq.is_some_and(|t| t >= seq);
-                    if !kept_newest && !covered {
-                        kept_newest = true;
-                        match vtype {
-                            ValueType::Value | ValueType::BlobIndex => {
-                                final_entries
-                                    .push((InternalKey::new(ukey.clone(), seq, vtype), raw));
-                            }
-                            ValueType::Deletion | ValueType::SingleDeletion if !is_bottommost => {
-                                final_entries
-                                    .push((InternalKey::new(ukey.clone(), seq, vtype), raw));
-                            }
-                            _ => {}
-                        }
-                    } else if vtype == ValueType::BlobIndex
-                        && let Ok(BlobIndex::Blob {
-                            file_number, size, ..
-                        }) = BlobIndex::decode(&raw)
-                    {
-                        let rec_bytes = BLOB_RECORD_HEADER_SIZE + ukey.len() as u64 + size;
-                        let e = dead_blobs.entry(file_number).or_insert((0, 0));
-                        e.0 += 1;
-                        e.1 += rec_bytes;
-                    }
-                }
-            }
-
-            let final_rdels = if is_bottommost {
-                Vec::new()
-            } else {
-                merged_rdels
-            };
-
             (
                 cf.id,
                 cf.next_epoch,
-                selected_l1_nums,
-                unselected_l1_starts,
-                deleted_ssts,
-                final_entries,
-                final_rdels,
-                dead_blobs,
+                is_bottommost,
+                l0,
+                l1,
+                cf.l1_has_overlap,
             )
         };
 
-        let split_res = self.write_split_l1_ssts(
+        // 1. Collect normalized L0 range tombstones and select overlapping L1 SSTs by streaming
+        //    only L0 keys (never loading L0 values into a BTreeMap).
+        let mut raw_l0_rdels = Vec::new();
+        let mut deleted_l0_nums: HashSet<u64> = HashSet::with_capacity(l0_snap.len());
+        let mut deleted_ssts: Vec<(u32, u64)> = Vec::with_capacity(l0_snap.len());
+        for sst in &l0_snap {
+            deleted_l0_nums.insert(sst.meta.number);
+            deleted_ssts.push((0, sst.meta.number));
+            raw_l0_rdels.extend(sst.reader.range_dels.iter().cloned());
+        }
+        let l0_rdels = FragmentedRangeTombstones::from_tombstones(raw_l0_rdels.iter().cloned());
+
+        let mut selected_l1 = vec![false; l1_snap.len()];
+        if !l1_snap.is_empty() {
+            // Stream L0 keys to mark L1 SSTs that contain at least one actual L0 user key.
+            let l0_runs: Vec<RunIter> = l0_snap
+                .iter()
+                .map(|s| RunIter::Single(Arc::clone(&s.reader).iter_owned()))
+                .collect();
+            let mut l0_iter = MergingSstIter::new(l0_runs)?;
+            let mut last_ukey: Option<Vec<u8>> = None;
+            let mut steps = 0usize;
+            while let Some((ik, _val)) = l0_iter.next_entry()? {
+                steps += 1;
+                if steps.is_multiple_of(CANCEL_CHECK_INTERVAL) && self.is_compaction_cancelled() {
+                    return Err(Self::compaction_cancelled_err());
+                }
+                if last_ukey.as_deref() == Some(ik.user_key.as_slice()) {
+                    continue;
+                }
+                let key = ik.user_key.as_slice();
+                if l1_has_overlap {
+                    for (idx, sst) in l1_snap.iter().enumerate() {
+                        if !selected_l1[idx] && sst_contains_user_key(&sst.meta, key) {
+                            selected_l1[idx] = true;
+                        }
+                    }
+                } else {
+                    let mut pos =
+                        l1_snap.partition_point(|s| s.meta.largest.user_key.as_slice() < key);
+                    while let Some(sst) = l1_snap.get(pos) {
+                        if key < sst.meta.smallest.user_key.as_slice() {
+                            break;
+                        }
+                        if sst_contains_user_key(&sst.meta, key) {
+                            selected_l1[pos] = true;
+                        }
+                        pos += 1;
+                    }
+                }
+                last_ukey = Some(ik.user_key);
+            }
+
+            // Mark L1 SSTs overlapping any L0 range tombstone, treating RangeDeletion sentinel
+            // `largest` bounds as exclusive so adjacent split shards do not chain-select.
+            for (idx, sst) in l1_snap.iter().enumerate() {
+                if !selected_l1[idx]
+                    && l0_rdels.overlaps_range(
+                        sst.meta.smallest.user_key.as_slice(),
+                        sst.meta.largest.user_key.as_slice(),
+                        is_range_del_sentinel(&sst.meta.largest),
+                    )
+                {
+                    selected_l1[idx] = true;
+                }
+            }
+
+            // Fixpoint expansion: if any selected L1 SST overlaps another L1 SST (e.g. a
+            // legacy DB with unclipped range tombstones) or carries a range tombstone that
+            // overlaps an unselected L1 SST, pull that L1 SST in so L1 heals cleanly back to
+            // strictly non-overlapping shards on the very first compaction.
+            let mut frontier: Vec<usize> = selected_l1
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &sel)| sel.then_some(i))
+                .collect();
+            while !frontier.is_empty() {
+                let mut frontier_rdels = Vec::new();
+                for &idx in &frontier {
+                    frontier_rdels.extend(l1_snap[idx].reader.range_dels.iter().cloned());
+                }
+                let frag_frontier = FragmentedRangeTombstones::from_tombstones(frontier_rdels);
+                let mut next_frontier = Vec::new();
+                for (j, cand) in l1_snap.iter().enumerate() {
+                    if selected_l1[j] {
+                        continue;
+                    }
+                    let rdel_hit = frag_frontier.overlaps_range(
+                        cand.meta.smallest.user_key.as_slice(),
+                        cand.meta.largest.user_key.as_slice(),
+                        is_range_del_sentinel(&cand.meta.largest),
+                    );
+                    let bound_hit = frontier
+                        .iter()
+                        .any(|&f_idx| sst_bounds_overlap(&cand.meta, &l1_snap[f_idx].meta));
+                    if rdel_hit || bound_hit {
+                        selected_l1[j] = true;
+                        next_frontier.push(j);
+                    }
+                }
+                frontier = next_frontier;
+            }
+        }
+
+        let mut selected_l1_nums: HashSet<u64> = HashSet::new();
+        let mut selected_l1_ssts: Vec<Arc<OpenedSst>> = Vec::new();
+        let mut unselected_l1_bounds: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut all_raw_rdels = raw_l0_rdels;
+
+        for (idx, sst) in l1_snap.iter().enumerate() {
+            if selected_l1[idx] {
+                selected_l1_nums.insert(sst.meta.number);
+                deleted_ssts.push((1, sst.meta.number));
+                all_raw_rdels.extend(sst.reader.range_dels.iter().cloned());
+                selected_l1_ssts.push(Arc::clone(sst));
+            } else {
+                unselected_l1_bounds.push((
+                    sst.meta.smallest.user_key.clone(),
+                    sst.meta.largest.user_key.clone(),
+                ));
+            }
+        }
+        unselected_l1_bounds.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Fragment, deduplicate, and coalesce all range tombstones in O(T log T).
+        let merged_rdels = FragmentedRangeTombstones::from_tombstones(all_raw_rdels);
+        let output_rdels = if is_bottommost {
+            FragmentedRangeTombstones::default()
+        } else {
+            merged_rdels.clone()
+        };
+
+        // 2. Stream K-way merge over L0 + selected L1 directly into size-bounded L1 shards.
+        let mut runs: Vec<RunIter> = Vec::with_capacity(l0_snap.len() + selected_l1_ssts.len());
+        for sst in &l0_snap {
+            runs.push(RunIter::Single(Arc::clone(&sst.reader).iter_owned()));
+        }
+        push_level_runs(&selected_l1_ssts, &mut runs);
+
+        let sync_on_flush = self.sync_on_flush.load(Ordering::Relaxed);
+        let target_sst_bytes = self.target_sst_bytes.load(Ordering::Relaxed);
+        let mut shard_writer = StreamingL1ShardWriter::new(
+            &self.dir,
+            &self.next_file_number,
+            sync_on_flush,
+            target_sst_bytes,
             cf_id,
             cf_name,
             epoch,
-            &final_entries,
-            &final_rdels,
-            &unselected_l1_starts,
+            &output_rdels,
+            &unselected_l1_bounds,
         );
-        let new_sst_metas = self.run_or_poison(split_res)?;
+        let mut dead_blobs: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
 
-        if self.sync_on_flush && !new_sst_metas.is_empty() {
-            let res = manifest_writer::sync_dir(&self.dir);
-            self.run_or_poison(res)?;
+        let stream_res: Result<()> = (|| {
+            let mut iter = MergingSstIter::new(runs)?;
+            let mut rdel_cursor = merged_rdels.cursor();
+            let mut current_key: Option<Vec<u8>> = None;
+            let mut current_tomb_seq: Option<u64> = None;
+            let mut kept_newest = false;
+            let mut steps = 0usize;
+
+            while let Some((ik, raw)) = iter.next_entry()? {
+                steps += 1;
+                if steps.is_multiple_of(CANCEL_CHECK_INTERVAL) && self.is_compaction_cancelled() {
+                    return Err(Self::compaction_cancelled_err());
+                }
+                if current_key.as_deref() != Some(ik.user_key.as_slice()) {
+                    current_tomb_seq = rdel_cursor.max_covering_seqno(&ik.user_key);
+                    current_key = Some(ik.user_key.clone());
+                    kept_newest = false;
+                }
+                let covered = current_tomb_seq.is_some_and(|t| t >= ik.seqno);
+                if !kept_newest && !covered {
+                    kept_newest = true;
+                    match ik.value_type {
+                        ValueType::Value | ValueType::BlobIndex => {
+                            shard_writer.push(ik, raw)?;
+                        }
+                        ValueType::Deletion | ValueType::SingleDeletion if !is_bottommost => {
+                            shard_writer.push(ik, raw)?;
+                        }
+                        _ => {}
+                    }
+                } else if ik.value_type == ValueType::BlobIndex
+                    && let Ok(BlobIndex::Blob {
+                        file_number, size, ..
+                    }) = BlobIndex::decode(&raw)
+                {
+                    let rec_bytes = BLOB_RECORD_HEADER_SIZE + ik.user_key.len() as u64 + size;
+                    let e = dead_blobs.entry(file_number).or_insert((0, 0));
+                    e.0 += 1;
+                    e.1 += rec_bytes;
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = stream_res {
+            if is_cancelled_err(&err) {
+                shard_writer.cleanup_uncommitted();
+                return Err(err);
+            }
+            return self.poison_on_err(Err(err));
+        }
+
+        let (new_sst_metas, created_files) = match shard_writer.finish() {
+            Ok(done) => done,
+            Err(err) => return self.poison_on_err(Err(err)),
+        };
+
+        if self.is_compaction_cancelled() {
+            cleanup_paths(&created_files);
+            return Err(Self::compaction_cancelled_err());
+        }
+
+        if sync_on_flush && !new_sst_metas.is_empty() {
+            self.poison_on_err(manifest_writer::sync_dir(&self.dir))?;
         }
 
         let mut new_opened = Vec::with_capacity(new_sst_metas.len());
         for meta in &new_sst_metas {
-            let reader = SstReader::open(&self.dir.join(format!("{:06}.sst", meta.number)))?;
-            new_opened.push(OpenedSst {
+            let reader = Arc::new(SstReader::open(
+                &self.dir.join(format!("{:06}.sst", meta.number)),
+            )?);
+            new_opened.push(Arc::new(OpenedSst {
                 meta: meta.clone(),
                 reader,
-            });
+            }));
         }
 
-        let mut edit = VersionEditBuilder {
-            column_family: cf_id,
-            next_file_number: Some(self.next_file_number),
-            last_sequence: Some(self.last_sequence),
-            deleted_files: deleted_ssts.clone(),
-            new_files: new_sst_metas,
-            ..Default::default()
-        };
-        for (&bnum, &(gc, gb)) in &dead_blobs {
-            edit.blob_garbages.push((bnum, gc, gb));
-        }
-        let manifest_res = manifest_writer::append_edits_with_sync(
-            &self.dir,
-            &self.manifest_name,
-            &[edit],
-            self.sync_on_flush,
-        );
-        self.run_or_poison(manifest_res)?;
-
+        // 3. Brief atomic MANIFEST + in-memory version install under write_lock + state.write().
         let dead_blob_files: Vec<u64> = {
-            let cf = self.cfs.get_mut(cf_name).unwrap();
-            cf.levels[0].clear();
+            let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            state.check_writable(self.read_only)?;
+            if self.is_compaction_cancelled() {
+                drop(state);
+                drop(_write_guard);
+                cleanup_paths(&created_files);
+                return Err(Self::compaction_cancelled_err());
+            }
+
+            let mut edit = VersionEditBuilder {
+                column_family: cf_id,
+                next_file_number: Some(self.next_file_number.load(Ordering::SeqCst)),
+                last_sequence: Some(state.last_sequence),
+                deleted_files: deleted_ssts.clone(),
+                new_files: new_sst_metas,
+                ..Default::default()
+            };
+            for (&bnum, &(gc, gb)) in &dead_blobs {
+                edit.blob_garbages.push((bnum, gc, gb));
+            }
+            if let Err(err) = manifest_writer::append_edits_with_sync(
+                &self.dir,
+                &self.manifest_name,
+                &[edit],
+                sync_on_flush,
+            ) {
+                state.poison_writes(&err);
+                return Err(err);
+            }
+
+            let cf = state.cfs.get_mut(cf_name).unwrap();
+            // Remove only the exact snapshotted L0/L1 SSTs so concurrently flushed L0 SSTs survive.
+            if let Some(l0) = cf.levels.first_mut() {
+                l0.retain(|s| !deleted_l0_nums.contains(&s.meta.number));
+            }
             if cf.levels.len() < 2 {
                 cf.levels.resize_with(2, Vec::new);
             }
             cf.levels[1].retain(|s| !selected_l1_nums.contains(&s.meta.number));
             cf.levels[1].extend(new_opened);
             cf.levels[1].sort_by(|a, b| a.meta.smallest.user_key.cmp(&b.meta.smallest.user_key));
+            cf.refresh_l1_overlap();
             cf.next_epoch += 1;
 
             for (&bnum, &(gc, gb)) in &dead_blobs {
@@ -1263,7 +1587,14 @@ impl Db {
             for bnum in &unreferenced {
                 cf.blob_files.remove(bnum);
             }
-            cf.rebuild_range_dels();
+            cf.rebuild_sst_range_dels();
+
+            if !unreferenced.is_empty() {
+                let mut cache = self.blob_readers.lock().unwrap_or_else(|e| e.into_inner());
+                for bnum in &unreferenced {
+                    cache.remove(bnum);
+                }
+            }
             unreferenced
         };
 
@@ -1271,20 +1602,27 @@ impl Db {
             let _ = fs_ops::remove_file(&self.dir.join(format!("{sst_num:06}.sst")), IoTarget::Sst);
         }
         for bnum in &dead_blob_files {
-            self.blob_readers.lock().unwrap().remove(bnum);
             let _ = fs_ops::remove_file(&self.dir.join(format!("{bnum:06}.blob")), IoTarget::Blob);
         }
 
         Ok(())
     }
 
-    /// Full compaction of `cf_name` into a clean bottommost SST, dropping tombstones and
+    /// Full compaction of `cf_name` into clean bottommost L1 SSTs, dropping tombstones and
     /// accounting BlobDB garbage. When `relocate_blobs` is true (or garbage >= 25% of live
-    /// blob bytes), rewrites surviving blobs into a fresh `.blob` file and unlinks obsolete files.
-    pub fn compact_cf(&mut self, cf_name: &str, relocate_blobs: bool) -> Result<()> {
-        self.check_writable()?;
+    /// blob bytes, or any individual blob file >= 50% garbage), rewrites surviving blobs into
+    /// fresh `.blob` files and unlinks obsolete files.
+    ///
+    /// Runs the heavy read/merge/blob-relocation/SST-write phase streamingly without holding
+    /// the database state lock, allowing concurrent reads (and writes) throughout compaction.
+    pub fn compact_cf(&self, cf_name: &str, relocate_blobs: bool) -> Result<()> {
+        let _compact_guard = self.compact_lock.lock().unwrap_or_else(|e| e.into_inner());
+
         if self.memory {
-            let cf = self
+            let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            state.check_writable(self.read_only)?;
+            let cf = state
                 .cfs
                 .get_mut(cf_name)
                 .ok_or_else(|| Error::NotFound(format!("column family {cf_name:?} not found")))?;
@@ -1298,10 +1636,13 @@ impl Db {
                     }
                 }
             }
-            let rdels = std::mem::take(&mut cf.memtable.range_dels);
+            let rdels = FragmentedRangeTombstones::from_tombstones(std::mem::take(
+                &mut cf.memtable.range_dels,
+            ));
+            let mut cursor = rdels.cursor();
             let mut new_bytes = 0usize;
             for (ukey, (seq, mv)) in latest {
-                if max_covering_seqno(&rdels, &ukey).is_some_and(|t| t >= seq) {
+                if cursor.max_covering_seqno(&ukey).is_some_and(|t| t >= seq) {
                     continue;
                 }
                 if let MemValue::Value(v) = mv {
@@ -1313,99 +1654,76 @@ impl Db {
                 }
             }
             cf.memtable_bytes = new_bytes;
-            cf.rebuild_range_dels();
+            cf.rebuild_all_range_dels();
             return Ok(());
         }
-        self.flush_cf(cf_name)?;
 
-        // Match RocksDB's BottommostLevelCompaction::Skip: when `relocate_blobs` is false,
-        // if no L0 files need merging, there is at most one non-empty level with no range
-        // tombstones, and blob garbage is below the 25% threshold, skip rewriting bottommost SSTs.
-        if !relocate_blobs {
-            let cf = self.cf(cf_name)?;
-            let l0_empty = cf.levels.first().is_none_or(|l| l.is_empty());
-            let non_empty_levels = cf.levels.iter().filter(|l| !l.is_empty()).count();
-            let live_blob = cf.live_blob_file_size();
-            let garb_blob = cf.live_blob_file_garbage_size();
-            let has_heavy_garbage_file = cf.blob_files.values().any(|b| {
-                b.garbage_blob_count > 0
-                    && b.garbage_blob_count < b.total_blob_count
-                    && b.garbage_blob_bytes.saturating_mul(2) >= b.total_blob_bytes
-            });
-            let needs_blob_gc =
-                (garb_blob > 0 && garb_blob >= live_blob.div_ceil(4)) || has_heavy_garbage_file;
-            if l0_empty && non_empty_levels <= 1 && cf.all_range_dels.is_empty() && !needs_blob_gc {
-                return Ok(());
-            }
+        if self.is_compaction_cancelled() {
+            return Err(Self::compaction_cancelled_err());
         }
 
-        let (cf_id, deleted_ssts, live_entries, dead_blobs, epoch) = {
-            let cf = self.cf(cf_name)?;
-            let mut deleted_ssts: Vec<(u32, u64)> = Vec::new();
-            // Keep ALL versions so we can accurately account for shadowed BlobIndex records.
-            let mut by_user_key: VersionsByUserKey = BTreeMap::new();
+        self.flush_cf_without_l0_compact(cf_name)?;
 
+        // 1. Brief read-lock snapshot of all SSTs, blob metadata, and normalized range tombstones.
+        let (cf_id, epoch, levels_snap, deleted_ssts, deleted_set, blob_files_snap, sst_rdels) = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            state.check_writable(self.read_only)?;
+            let cf = state.cf(cf_name)?;
+
+            // Match RocksDB's BottommostLevelCompaction::Skip: when `relocate_blobs` is false,
+            // if no L0 files need merging, there is at most one non-empty level with no range
+            // tombstones, no overlapping L1 shards, and blob garbage is below threshold, skip.
+            if !relocate_blobs {
+                let l0_empty = cf.levels.first().is_none_or(|l| l.is_empty());
+                let non_empty_levels = cf.levels.iter().filter(|l| !l.is_empty()).count();
+                let live_blob = cf.live_blob_file_size();
+                let garb_blob = cf.live_blob_file_garbage_size();
+                let has_heavy_garbage_file = cf.blob_files.values().any(|b| {
+                    b.garbage_blob_count > 0
+                        && b.garbage_blob_count < b.total_blob_count
+                        && b.garbage_blob_bytes.saturating_mul(2) >= b.total_blob_bytes
+                });
+                let needs_blob_gc =
+                    (garb_blob > 0 && garb_blob >= live_blob.div_ceil(4)) || has_heavy_garbage_file;
+                if l0_empty
+                    && non_empty_levels <= 1
+                    && !cf.l1_has_overlap
+                    && !cf.has_any_range_dels()
+                    && !needs_blob_gc
+                {
+                    return Ok(());
+                }
+            }
+
+            let mut deleted_ssts: Vec<(u32, u64)> = Vec::new();
+            let mut deleted_set: HashSet<u64> = HashSet::new();
             for (lvl_idx, lvl) in cf.levels.iter().enumerate() {
                 for sst in lvl {
                     deleted_ssts.push((lvl_idx as u32, sst.meta.number));
-                    sst.reader.for_each_entry(|ikey, val| {
-                        let parsed = ParsedInternalKey::parse(&ikey)?;
-                        by_user_key
-                            .entry(parsed.user_key.to_vec())
-                            .or_default()
-                            .push((parsed.seqno, parsed.value_type, val));
-                        Ok(())
-                    })?;
+                    deleted_set.insert(sst.meta.number);
                 }
             }
             if deleted_ssts.is_empty() {
                 return Ok(());
             }
 
-            let mut live_entries: Vec<(InternalKey, Vec<u8>)> = Vec::new();
-            let mut dead_blobs: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-
-            for (ukey, mut versions) in by_user_key {
-                versions.sort_by_key(|v| std::cmp::Reverse(v.0)); // newest first
-                let tomb_seq = max_covering_seqno(&cf.all_range_dels, &ukey);
-                let mut kept_newest = false;
-
-                for (seq, vtype, raw) in versions {
-                    let covered = tomb_seq.is_some_and(|t| t >= seq);
-                    if !kept_newest && !covered {
-                        kept_newest = true;
-                        match vtype {
-                            ValueType::Value | ValueType::BlobIndex => {
-                                live_entries
-                                    .push((InternalKey::new(ukey.clone(), seq, vtype), raw));
-                            }
-                            ValueType::Deletion | ValueType::SingleDeletion => {}
-                            _ => {}
-                        }
-                    } else if vtype == ValueType::BlobIndex
-                        && let Ok(BlobIndex::Blob {
-                            file_number, size, ..
-                        }) = BlobIndex::decode(&raw)
-                    {
-                        let rec_bytes = BLOB_RECORD_HEADER_SIZE + ukey.len() as u64 + size;
-                        let e = dead_blobs.entry(file_number).or_insert((0, 0));
-                        e.0 += 1;
-                        e.1 += rec_bytes;
-                    }
-                }
-            }
-            (cf.id, deleted_ssts, live_entries, dead_blobs, cf.next_epoch)
+            (
+                cf.id,
+                cf.next_epoch,
+                cf.levels.clone(),
+                deleted_ssts,
+                deleted_set,
+                cf.blob_files.clone(),
+                cf.sst_range_dels.clone(),
+            )
         };
 
-        // Decide which blob files to relocate. When `relocate_blobs` is explicitly requested,
-        // relocate every surviving blob; when auto-triggered by >= 25% garbage, only relocate
-        // blobs belonging to files that actually carry garbage so 0%-garbage files are never
-        // re-read and rewritten during routine cache eviction.
+        // 2. Decide which blob files to relocate via a zero-value-retention streaming pass when
+        //    `!relocate_blobs` and blob files exist.
         let mut relocate_set: HashSet<u64> = HashSet::new();
-        if !relocate_blobs {
-            let cf = self.cf(cf_name)?;
-            let projected_live: u64 = cf
-                .blob_files
+        if !relocate_blobs && !blob_files_snap.is_empty() {
+            let dead_blobs = self.tally_dead_blobs_streaming(&levels_snap, &sst_rdels)?;
+            let projected_live: u64 = blob_files_snap
                 .values()
                 .map(|b| {
                     let add_g = dead_blobs.get(&b.number).map_or(0, |x| x.0);
@@ -1416,8 +1734,7 @@ impl Db {
                     }
                 })
                 .sum();
-            let projected_garb: u64 = cf
-                .blob_files
+            let projected_garb: u64 = blob_files_snap
                 .values()
                 .map(|b| {
                     let (ag_c, ag_b) = dead_blobs.get(&b.number).copied().unwrap_or((0, 0));
@@ -1430,7 +1747,7 @@ impl Db {
                 .sum();
             let global_gc =
                 projected_live > 0 && projected_garb.saturating_mul(4) >= projected_live;
-            for b in cf.blob_files.values() {
+            for b in blob_files_snap.values() {
                 let (ag_c, ag_b) = dead_blobs.get(&b.number).copied().unwrap_or((0, 0));
                 let total_g_count = b.garbage_blob_count.saturating_add(ag_c);
                 let total_g_bytes = b.garbage_blob_bytes.saturating_add(ag_b);
@@ -1443,133 +1760,221 @@ impl Db {
             }
         }
 
-        let mut final_entries = Vec::with_capacity(live_entries.len());
+        // 3. Streaming merge + optional blob relocation + bounded-RAM L1 shard writes
+        //    (zero locks held on `state` or `write_lock`).
+        let sync_on_flush = self.sync_on_flush.load(Ordering::Relaxed);
+        let blob_file_size = self.blob_file_size.load(Ordering::Relaxed);
+        let target_sst_bytes = self.target_sst_bytes.load(Ordering::Relaxed);
+        let empty_rdels = FragmentedRangeTombstones::default();
+        let mut shard_writer = StreamingL1ShardWriter::new(
+            &self.dir,
+            &self.next_file_number,
+            sync_on_flush,
+            target_sst_bytes,
+            cf_id,
+            cf_name,
+            epoch,
+            &empty_rdels,
+            &[],
+        );
+
         let mut new_blob_writer: Option<BlobFileWriter> = None;
         let mut finished_new_blobs = Vec::new();
-        let mut all_garbage = dead_blobs;
+        let mut created_blob_paths: Vec<PathBuf> = Vec::new();
+        let mut all_garbage: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
 
-        for (ik, raw) in live_entries {
-            if ik.value_type == ValueType::BlobIndex {
-                if let BlobIndex::Blob {
-                    file_number,
-                    offset,
-                    size,
-                    compression,
-                } = BlobIndex::decode(&raw)?
-                {
-                    if relocate_blobs || relocate_set.contains(&file_number) {
-                        let val = self.read_blob_cached(
-                            &ik.user_key,
-                            file_number,
-                            offset,
-                            size,
-                            compression,
-                        )?;
-                        if let Some(bw) = new_blob_writer.as_ref()
-                            && bw.current_bytes() >= self.blob_file_size
-                        {
-                            let sync = self.sync_on_flush;
-                            let stats = self.run_or_poison(
-                                new_blob_writer.take().unwrap().finish_with_sync(sync),
-                            )?;
-                            finished_new_blobs.push(stats);
-                        }
-                        if new_blob_writer.is_none() {
-                            let new_blob_num = self.next_file_number;
-                            self.next_file_number += 1;
-                            let bw = self.run_or_poison(BlobFileWriter::create(
-                                &self.dir,
-                                new_blob_num,
-                                cf_id,
-                            ))?;
-                            new_blob_writer = Some(bw);
-                        }
-                        let bw = new_blob_writer.as_mut().unwrap();
-                        let bnum = bw.file_number();
-                        let (new_off, new_sz) = match bw.add_blob(&ik.user_key, &val) {
-                            Ok(pos) => pos,
-                            Err(err) => {
-                                self.poison_writes(&err);
-                                return Err(err);
-                            }
-                        };
-                        let new_idx =
-                            blob::encode_blob_index(bnum, new_off, new_sz, CompressionType::None);
-                        final_entries.push((ik.clone(), new_idx));
+        let stream_res: Result<()> = (|| {
+            let runs = build_all_level_runs(&levels_snap);
+            let mut iter = MergingSstIter::new(runs)?;
+            let mut rdel_cursor = sst_rdels.cursor();
+            let mut current_key: Option<Vec<u8>> = None;
+            let mut current_tomb_seq: Option<u64> = None;
+            let mut kept_newest = false;
+            let mut steps = 0usize;
 
-                        // Mark old blob record as garbage.
-                        let rec_bytes = BLOB_RECORD_HEADER_SIZE + ik.user_key.len() as u64 + size;
-                        let e = all_garbage.entry(file_number).or_insert((0, 0));
-                        e.0 += 1;
-                        e.1 += rec_bytes;
-                    } else {
-                        final_entries.push((ik, raw));
-                    }
-                } else {
-                    final_entries.push((ik, raw));
+            while let Some((ik, raw)) = iter.next_entry()? {
+                steps += 1;
+                if steps.is_multiple_of(CANCEL_CHECK_INTERVAL) && self.is_compaction_cancelled() {
+                    return Err(Self::compaction_cancelled_err());
                 }
-            } else {
-                final_entries.push((ik, raw));
+                if current_key.as_deref() != Some(ik.user_key.as_slice()) {
+                    current_tomb_seq = rdel_cursor.max_covering_seqno(&ik.user_key);
+                    current_key = Some(ik.user_key.clone());
+                    kept_newest = false;
+                }
+                let covered = current_tomb_seq.is_some_and(|t| t >= ik.seqno);
+                if !kept_newest && !covered {
+                    kept_newest = true;
+                    match ik.value_type {
+                        ValueType::Value => {
+                            shard_writer.push(ik, raw)?;
+                        }
+                        ValueType::BlobIndex => {
+                            if let BlobIndex::Blob {
+                                file_number,
+                                offset,
+                                size,
+                                compression,
+                            } = BlobIndex::decode(&raw)?
+                            {
+                                if relocate_blobs || relocate_set.contains(&file_number) {
+                                    let val = self.read_blob_cached(
+                                        &ik.user_key,
+                                        file_number,
+                                        offset,
+                                        size,
+                                        compression,
+                                    )?;
+                                    if let Some(bw) = new_blob_writer.as_ref()
+                                        && bw.current_bytes() >= blob_file_size
+                                    {
+                                        let stats = new_blob_writer
+                                            .take()
+                                            .unwrap()
+                                            .finish_with_sync(sync_on_flush)?;
+                                        finished_new_blobs.push(stats);
+                                    }
+                                    if new_blob_writer.is_none() {
+                                        let new_blob_num = self.alloc_file_number();
+                                        let bw =
+                                            BlobFileWriter::create(&self.dir, new_blob_num, cf_id)?;
+                                        created_blob_paths
+                                            .push(self.dir.join(format!("{new_blob_num:06}.blob")));
+                                        new_blob_writer = Some(bw);
+                                    }
+                                    let bw = new_blob_writer.as_mut().unwrap();
+                                    let bnum = bw.file_number();
+                                    let (new_off, new_sz) = bw.add_blob(&ik.user_key, &val)?;
+                                    let new_idx = blob::encode_blob_index(
+                                        bnum,
+                                        new_off,
+                                        new_sz,
+                                        CompressionType::None,
+                                    );
+                                    let rec_bytes =
+                                        BLOB_RECORD_HEADER_SIZE + ik.user_key.len() as u64 + size;
+                                    let e = all_garbage.entry(file_number).or_insert((0, 0));
+                                    e.0 += 1;
+                                    e.1 += rec_bytes;
+                                    shard_writer.push(ik, new_idx)?;
+                                } else {
+                                    shard_writer.push(ik, raw)?;
+                                }
+                            } else {
+                                shard_writer.push(ik, raw)?;
+                            }
+                        }
+                        ValueType::Deletion | ValueType::SingleDeletion => {}
+                        _ => {}
+                    }
+                } else if ik.value_type == ValueType::BlobIndex
+                    && let Ok(BlobIndex::Blob {
+                        file_number, size, ..
+                    }) = BlobIndex::decode(&raw)
+                {
+                    let rec_bytes = BLOB_RECORD_HEADER_SIZE + ik.user_key.len() as u64 + size;
+                    let e = all_garbage.entry(file_number).or_insert((0, 0));
+                    e.0 += 1;
+                    e.1 += rec_bytes;
+                }
             }
+
+            if let Some(bw) = new_blob_writer.take() {
+                let stats = bw.finish_with_sync(sync_on_flush)?;
+                finished_new_blobs.push(stats);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = stream_res {
+            drop(new_blob_writer);
+            if is_cancelled_err(&err) {
+                shard_writer.cleanup_uncommitted();
+                cleanup_paths(&created_blob_paths);
+                return Err(err);
+            }
+            return self.poison_on_err(Err(err));
         }
 
-        if let Some(bw) = new_blob_writer {
-            let sync = self.sync_on_flush;
-            let stats = self.run_or_poison(bw.finish_with_sync(sync))?;
-            finished_new_blobs.push(stats);
+        let (new_sst_metas, created_sst_paths) = match shard_writer.finish() {
+            Ok(done) => done,
+            Err(err) => return self.poison_on_err(Err(err)),
+        };
+
+        if self.is_compaction_cancelled() {
+            cleanup_paths(&created_sst_paths);
+            cleanup_paths(&created_blob_paths);
+            return Err(Self::compaction_cancelled_err());
         }
 
-        let split_res = self.write_split_l1_ssts(cf_id, cf_name, epoch, &final_entries, &[], &[]);
-        let new_sst_metas = self.run_or_poison(split_res)?;
-
-        if self.sync_on_flush && (!finished_new_blobs.is_empty() || !new_sst_metas.is_empty()) {
-            let res = manifest_writer::sync_dir(&self.dir);
-            self.run_or_poison(res)?;
+        if sync_on_flush && (!finished_new_blobs.is_empty() || !new_sst_metas.is_empty()) {
+            self.poison_on_err(manifest_writer::sync_dir(&self.dir))?;
         }
 
-        // Open new SSTs before publishing their MANIFEST edit.
+        // Open new SSTs before publishing their MANIFEST edit (still outside locks).
         let mut new_opened = Vec::with_capacity(new_sst_metas.len());
         for meta in &new_sst_metas {
-            let reader = SstReader::open(&self.dir.join(format!("{:06}.sst", meta.number)))?;
-            new_opened.push(OpenedSst {
+            let reader = Arc::new(SstReader::open(
+                &self.dir.join(format!("{:06}.sst", meta.number)),
+            )?);
+            new_opened.push(Arc::new(OpenedSst {
                 meta: meta.clone(),
                 reader,
-            });
+            }));
         }
 
-        let mut edit = VersionEditBuilder {
-            column_family: cf_id,
-            next_file_number: Some(self.next_file_number),
-            last_sequence: Some(self.last_sequence),
-            deleted_files: deleted_ssts.clone(),
-            new_files: new_sst_metas,
-            ..Default::default()
-        };
-        for bs in &finished_new_blobs {
-            edit.blob_additions
-                .push((bs.file_number, bs.total_blob_count, bs.total_blob_bytes));
-        }
-        for (&bnum, &(gc, gb)) in &all_garbage {
-            edit.blob_garbages.push((bnum, gc, gb));
-        }
-        let manifest_res = manifest_writer::append_edits_with_sync(
-            &self.dir,
-            &self.manifest_name,
-            &[edit],
-            self.sync_on_flush,
-        );
-        self.run_or_poison(manifest_res)?;
-
+        // 4. Brief atomic commit under write_lock + state.write().
         let dead_blob_files: Vec<u64> = {
-            let cf = self.cfs.get_mut(cf_name).unwrap();
+            let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            state.check_writable(self.read_only)?;
+            if self.is_compaction_cancelled() {
+                drop(state);
+                drop(_write_guard);
+                cleanup_paths(&created_sst_paths);
+                cleanup_paths(&created_blob_paths);
+                return Err(Self::compaction_cancelled_err());
+            }
+
+            let mut edit = VersionEditBuilder {
+                column_family: cf_id,
+                next_file_number: Some(self.next_file_number.load(Ordering::SeqCst)),
+                last_sequence: Some(state.last_sequence),
+                deleted_files: deleted_ssts.clone(),
+                new_files: new_sst_metas,
+                ..Default::default()
+            };
+            for bs in &finished_new_blobs {
+                edit.blob_additions.push((
+                    bs.file_number,
+                    bs.total_blob_count,
+                    bs.total_blob_bytes,
+                ));
+            }
+            for (&bnum, &(gc, gb)) in &all_garbage {
+                edit.blob_garbages.push((bnum, gc, gb));
+            }
+            if let Err(err) = manifest_writer::append_edits_with_sync(
+                &self.dir,
+                &self.manifest_name,
+                &[edit],
+                sync_on_flush,
+            ) {
+                state.poison_writes(&err);
+                return Err(err);
+            }
+
+            let cf = state.cfs.get_mut(cf_name).unwrap();
+            // Remove ONLY the exact snapshotted SSTs so any L0 SST flushed concurrently survives.
             for lvl in &mut cf.levels {
-                lvl.clear();
+                lvl.retain(|s| !deleted_set.contains(&s.meta.number));
             }
             if cf.levels.len() < 2 {
                 cf.levels.resize_with(2, Vec::new);
             }
             cf.levels[1].extend(new_opened);
             cf.levels[1].sort_by(|a, b| a.meta.smallest.user_key.cmp(&b.meta.smallest.user_key));
+            cf.refresh_l1_overlap();
             cf.next_epoch += 1;
             for bs in finished_new_blobs {
                 cf.blob_files.insert(
@@ -1600,24 +2005,83 @@ impl Db {
             for bnum in &unreferenced {
                 cf.blob_files.remove(bnum);
             }
-            cf.rebuild_range_dels();
+            cf.rebuild_sst_range_dels();
+
+            if !unreferenced.is_empty() {
+                let mut cache = self.blob_readers.lock().unwrap_or_else(|e| e.into_inner());
+                for bnum in &unreferenced {
+                    cache.remove(bnum);
+                }
+            }
             unreferenced
         };
 
+        // 5. Unlink obsolete SST and blob files strictly after durable MANIFEST commit and
+        //    after the `state` write lock has drained all readers that saw the old version.
         for (_, sst_num) in deleted_ssts {
             let _ = fs_ops::remove_file(&self.dir.join(format!("{sst_num:06}.sst")), IoTarget::Sst);
         }
         for bnum in &dead_blob_files {
-            self.blob_readers.lock().unwrap().remove(bnum);
             let _ = fs_ops::remove_file(&self.dir.join(format!("{bnum:06}.blob")), IoTarget::Blob);
         }
 
         Ok(())
     }
 
+    fn tally_dead_blobs_streaming(
+        &self,
+        levels_snap: &[Vec<Arc<OpenedSst>>],
+        sst_rdels: &FragmentedRangeTombstones,
+    ) -> Result<BTreeMap<u64, (u64, u64)>> {
+        let runs = build_all_level_runs(levels_snap);
+        let mut iter = MergingSstIter::new(runs)?;
+        let mut rdel_cursor = sst_rdels.cursor();
+        let mut dead_blobs: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        let mut current_key: Option<Vec<u8>> = None;
+        let mut current_tomb_seq: Option<u64> = None;
+        let mut kept_newest = false;
+        let mut steps = 0usize;
+
+        while let Some((ik, raw)) = iter.next_entry()? {
+            steps += 1;
+            if steps.is_multiple_of(CANCEL_CHECK_INTERVAL) && self.is_compaction_cancelled() {
+                return Err(Self::compaction_cancelled_err());
+            }
+            if current_key.as_deref() != Some(ik.user_key.as_slice()) {
+                current_tomb_seq = rdel_cursor.max_covering_seqno(&ik.user_key);
+                current_key = Some(ik.user_key.clone());
+                kept_newest = false;
+            }
+            let covered = current_tomb_seq.is_some_and(|t| t >= ik.seqno);
+            if !kept_newest && !covered {
+                kept_newest = true;
+            } else if ik.value_type == ValueType::BlobIndex
+                && let Ok(BlobIndex::Blob {
+                    file_number, size, ..
+                }) = BlobIndex::decode(&raw)
+            {
+                let rec_bytes = BLOB_RECORD_HEADER_SIZE + ik.user_key.len() as u64 + size;
+                let e = dead_blobs.entry(file_number).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += rec_bytes;
+            }
+        }
+        Ok(dead_blobs)
+    }
+
     pub fn get_cf(&self, cf_name: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let cf = self.cf(cf_name)?;
-        let tomb_seq = max_covering_seqno(&cf.all_range_dels, key);
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        self.get_cf_with_state(&state, cf_name, key)
+    }
+
+    fn get_cf_with_state(
+        &self,
+        state: &DbState,
+        cf_name: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let cf = state.cf(cf_name)?;
+        let tomb_seq = cf.max_covering_seqno(key);
 
         let mut best: Option<(u64, ValueType, Vec<u8>)> = None;
 
@@ -1652,15 +2116,35 @@ impl Db {
             }
         }
 
-        // 3. L1..L6 (non-overlapping).
-        for lvl in cf.levels.iter().skip(1) {
-            let pos = lvl.partition_point(|s| s.meta.largest.user_key.as_slice() < key);
-            if let Some(sst) = lvl.get(pos)
-                && key >= sst.meta.smallest.user_key.as_slice()
-                && let Some(hit) = sst.reader.get(key)?
-                && best.as_ref().is_none_or(|b| hit.0 > b.0)
-            {
-                best = Some(hit);
+        // 3. L1..L6 (non-overlapping, tolerating range-del sentinel boundary equality and
+        //    pre-heal overlapping legacy L1 files).
+        for (idx, lvl) in cf.levels.iter().enumerate().skip(1) {
+            if idx == 1 && cf.l1_has_overlap {
+                for sst in lvl {
+                    if key < sst.meta.smallest.user_key.as_slice()
+                        || key > sst.meta.largest.user_key.as_slice()
+                    {
+                        continue;
+                    }
+                    if let Some(hit) = sst.reader.get(key)?
+                        && best.as_ref().is_none_or(|b| hit.0 > b.0)
+                    {
+                        best = Some(hit);
+                    }
+                }
+            } else {
+                let mut pos = lvl.partition_point(|s| s.meta.largest.user_key.as_slice() < key);
+                while let Some(sst) = lvl.get(pos) {
+                    if key < sst.meta.smallest.user_key.as_slice() {
+                        break;
+                    }
+                    if let Some(hit) = sst.reader.get(key)?
+                        && best.as_ref().is_none_or(|b| hit.0 > b.0)
+                    {
+                        best = Some(hit);
+                    }
+                    pos += 1;
+                }
             }
         }
 
@@ -1674,9 +2158,10 @@ impl Db {
     }
 
     pub fn multi_get_cf(&self, cf_name: &str, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(keys.len());
         for &k in keys {
-            out.push(self.get_cf(cf_name, k)?);
+            out.push(self.get_cf_with_state(&state, cf_name, k)?);
         }
         Ok(out)
     }
@@ -1688,7 +2173,8 @@ impl Db {
         upper: Option<&[u8]>,
         direction: ScanDirection,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let cf = self.cf(cf_name)?;
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let cf = state.cf(cf_name)?;
         let mut merged: BTreeMap<Vec<u8>, (u64, ValueType, Vec<u8>)> = BTreeMap::new();
 
         for (ik, mv) in &cf.memtable.entries {
@@ -1727,9 +2213,14 @@ impl Db {
             }
         }
 
+        let mut sst_cur = cf.sst_range_dels.cursor();
+        let mut mem_cur = cf.memtable_range_dels.cursor();
         let mut out = Vec::new();
         for (k, (seq, vtype, raw)) in merged {
-            if max_covering_seqno(&cf.all_range_dels, &k).is_some_and(|t| t >= seq) {
+            let tomb_seq = sst_cur
+                .max_covering_seqno(&k)
+                .max(mem_cur.max_covering_seqno(&k));
+            if tomb_seq.is_some_and(|t| t >= seq) {
                 continue;
             }
             if let Some(resolved) = self.resolve_value(&k, vtype, raw)? {
@@ -1781,7 +2272,7 @@ impl Db {
         compression: CompressionType,
     ) -> Result<Vec<u8>> {
         let reader = {
-            let mut cache = self.blob_readers.lock().unwrap();
+            let mut cache = self.blob_readers.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(r) = cache.get(&file_number) {
                 Arc::clone(r)
             } else {
@@ -1795,100 +2286,264 @@ impl Db {
         };
         reader.read_value(user_key, offset, size, compression)
     }
+}
 
-    fn cf(&self, name: &str) -> Result<&ColumnFamilyEngine> {
-        self.cfs
-            .get(name)
-            .ok_or_else(|| Error::NotFound(format!("column family {name:?} not found")))
+/// Streams a sorted sequence of strictly non-overlapping SSTs holding at most one data block in RAM.
+struct LevelIter {
+    ssts: Vec<Arc<SstReader>>,
+    next_sst: usize,
+    current: Option<SstIter>,
+}
+
+impl LevelIter {
+    fn new(ssts: Vec<Arc<SstReader>>) -> Self {
+        Self {
+            ssts,
+            next_sst: 0,
+            current: None,
+        }
     }
 
-    /// Writes sorted `(InternalKey, Vec<u8>)` entries into one or more non-overlapping
-    /// L1 SSTs bounded by `self.target_sst_bytes` and split cleanly around any unselected
-    /// L1 SST ranges so RocksDB's non-overlapping L1 invariant is always preserved.
-    fn write_split_l1_ssts(
-        &mut self,
-        cf_id: u32,
-        cf_name: &str,
-        epoch: u64,
-        entries: &[(InternalKey, Vec<u8>)],
-        range_dels: &[RangeTombstone],
-        unselected_l1_starts: &[Vec<u8>],
-    ) -> Result<Vec<SstFileMeta>> {
-        if entries.is_empty() {
-            if range_dels.is_empty() {
-                return Ok(Vec::new());
-            }
-            let sst_num = self.next_file_number;
-            self.next_file_number += 1;
-            let built = sst_writer::write_sst_with_sync(
-                &self.dir,
-                sst_num,
-                cf_id,
-                cf_name,
-                &[],
-                range_dels,
-                0,
-                self.sync_on_flush,
-            )?;
-            return Ok(vec![SstFileMeta {
-                number: built.file_number,
-                level: 1,
-                file_size: built.file_size,
-                smallest: built.smallest,
-                largest: built.largest,
-                smallest_seqno: built.smallest_seqno,
-                largest_seqno: built.largest_seqno,
-                oldest_blob_file_number: built.oldest_blob_file_number,
-                epoch_number: epoch,
-            }]);
-        }
-
-        let mut metas = Vec::new();
-        let mut start = 0usize;
-        let mut shard_bytes = 0usize;
-        let mut barrier_idx = unselected_l1_starts
-            .partition_point(|b| b.as_slice() <= entries[0].0.user_key.as_slice());
-
-        for i in 0..entries.len() {
-            let entry_bytes = entries[i].0.user_key.len() + 8 + entries[i].1.len();
-            if i > start && entries[i].0.user_key != entries[i - 1].0.user_key {
-                let crossed_barrier = unselected_l1_starts
-                    .get(barrier_idx)
-                    .is_some_and(|b| b.as_slice() < entries[i].0.user_key.as_slice());
-                if shard_bytes >= self.target_sst_bytes || crossed_barrier {
-                    metas.push(self.emit_l1_shard(
-                        cf_id,
-                        cf_name,
-                        epoch,
-                        &entries[start..i],
-                        range_dels,
-                    )?);
-                    start = i;
-                    shard_bytes = 0;
-                    while unselected_l1_starts
-                        .get(barrier_idx)
-                        .is_some_and(|b| b.as_slice() <= entries[start].0.user_key.as_slice())
-                    {
-                        barrier_idx += 1;
-                    }
+    fn next_entry(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        loop {
+            if let Some(iter) = self.current.as_mut() {
+                if let Some(entry) = iter.next_entry()? {
+                    return Ok(Some(entry));
                 }
+                self.current = None;
             }
-            shard_bytes += entry_bytes;
+            if self.next_sst >= self.ssts.len() {
+                return Ok(None);
+            }
+            let reader = Arc::clone(&self.ssts[self.next_sst]);
+            self.next_sst += 1;
+            self.current = Some(reader.iter_owned());
         }
-        metas.push(self.emit_l1_shard(cf_id, cf_name, epoch, &entries[start..], range_dels)?);
-        Ok(metas)
+    }
+}
+
+enum RunIter {
+    Single(SstIter),
+    Level(LevelIter),
+}
+
+impl RunIter {
+    fn next_entry(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        match self {
+            Self::Single(it) => it.next_entry(),
+            Self::Level(it) => it.next_entry(),
+        }
+    }
+}
+
+fn push_level_runs(lvl: &[Arc<OpenedSst>], runs: &mut Vec<RunIter>) {
+    if lvl.is_empty() {
+        return;
+    }
+    if level_is_strictly_disjoint(lvl) {
+        let readers = lvl.iter().map(|s| Arc::clone(&s.reader)).collect();
+        runs.push(RunIter::Level(LevelIter::new(readers)));
+    } else {
+        for sst in lvl {
+            runs.push(RunIter::Single(Arc::clone(&sst.reader).iter_owned()));
+        }
+    }
+}
+
+fn build_all_level_runs(levels: &[Vec<Arc<OpenedSst>>]) -> Vec<RunIter> {
+    let mut runs = Vec::new();
+    for (lvl_idx, lvl) in levels.iter().enumerate() {
+        if lvl.is_empty() {
+            continue;
+        }
+        if lvl_idx == 0 {
+            for sst in lvl {
+                runs.push(RunIter::Single(Arc::clone(&sst.reader).iter_owned()));
+            }
+        } else {
+            push_level_runs(lvl, &mut runs);
+        }
+    }
+    runs
+}
+
+struct HeapItem {
+    key: InternalKey,
+    run_idx: usize,
+    value: Vec<u8>,
+}
+
+impl PartialEq for HeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.run_idx == other.run_idx
+    }
+}
+
+impl Eq for HeapItem {}
+
+impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key
+            .cmp(&other.key)
+            .then_with(|| self.run_idx.cmp(&other.run_idx))
+    }
+}
+
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// K-way streaming merge iterator yielding `(InternalKey, Vec<u8>)` in ascending `InternalKey`
+/// order (`user_key ASC, seqno DESC`) with `O(runs * block_size)` RAM.
+struct MergingSstIter {
+    runs: Vec<RunIter>,
+    heap: BinaryHeap<Reverse<HeapItem>>,
+}
+
+impl MergingSstIter {
+    fn new(mut runs: Vec<RunIter>) -> Result<Self> {
+        let mut heap = BinaryHeap::with_capacity(runs.len());
+        for (idx, run) in runs.iter_mut().enumerate() {
+            if let Some((raw_key, value)) = run.next_entry()? {
+                let key = InternalKey::from_encoded(&raw_key)?;
+                heap.push(Reverse(HeapItem {
+                    key,
+                    run_idx: idx,
+                    value,
+                }));
+            }
+        }
+        Ok(Self { runs, heap })
     }
 
-    fn emit_l1_shard(
-        &mut self,
+    fn next_entry(&mut self) -> Result<Option<(InternalKey, Vec<u8>)>> {
+        let Some(Reverse(item)) = self.heap.pop() else {
+            return Ok(None);
+        };
+        if let Some((raw_key, value)) = self.runs[item.run_idx].next_entry()? {
+            let key = InternalKey::from_encoded(&raw_key)?;
+            self.heap.push(Reverse(HeapItem {
+                key,
+                run_idx: item.run_idx,
+                value,
+            }));
+        }
+        Ok(Some((item.key, item.value)))
+    }
+}
+
+/// Streams sorted unique-user-key entries into size-bounded, non-overlapping L1 SST shards,
+/// clipping normalized range tombstones strictly to each shard's partition and splitting cleanly
+/// around any unselected L1 SST ranges.
+struct StreamingL1ShardWriter<'a> {
+    dir: &'a Path,
+    next_file_number: &'a AtomicU64,
+    sync_on_flush: bool,
+    target_sst_bytes: usize,
+    cf_id: u32,
+    cf_name: &'a str,
+    epoch: u64,
+    range_dels: &'a FragmentedRangeTombstones,
+    unselected_l1: &'a [(Vec<u8>, Vec<u8>)],
+    barrier_idx: usize,
+    part_lo: Option<Vec<u8>>,
+    buf: Vec<(InternalKey, Vec<u8>)>,
+    buf_bytes: usize,
+    metas: Vec<SstFileMeta>,
+    created_files: Vec<PathBuf>,
+}
+
+impl<'a> StreamingL1ShardWriter<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        dir: &'a Path,
+        next_file_number: &'a AtomicU64,
+        sync_on_flush: bool,
+        target_sst_bytes: usize,
         cf_id: u32,
-        cf_name: &str,
+        cf_name: &'a str,
         epoch: u64,
-        shard: &[(InternalKey, Vec<u8>)],
-        range_dels: &[RangeTombstone],
-    ) -> Result<SstFileMeta> {
+        range_dels: &'a FragmentedRangeTombstones,
+        unselected_l1: &'a [(Vec<u8>, Vec<u8>)],
+    ) -> Self {
+        Self {
+            dir,
+            next_file_number,
+            sync_on_flush,
+            target_sst_bytes,
+            cf_id,
+            cf_name,
+            epoch,
+            range_dels,
+            unselected_l1,
+            barrier_idx: 0,
+            part_lo: None,
+            buf: Vec::new(),
+            buf_bytes: 0,
+            metas: Vec::new(),
+            created_files: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, ik: InternalKey, val: Vec<u8>) -> Result<()> {
+        while let Some((u_lo, u_hi)) = self.unselected_l1.get(self.barrier_idx) {
+            if u_lo.as_slice() >= ik.user_key.as_slice() {
+                break;
+            }
+            let shard_rdels = self
+                .range_dels
+                .clip_to_range(self.part_lo.as_deref(), Some(u_lo.as_slice()));
+            if !self.buf.is_empty() || !shard_rdels.is_empty() {
+                self.emit_buf(&shard_rdels)?;
+            }
+            self.part_lo = Some(u_hi.clone());
+            self.barrier_idx += 1;
+        }
+
+        if !self.buf.is_empty()
+            && self.buf_bytes >= self.target_sst_bytes
+            && self
+                .buf
+                .last()
+                .is_some_and(|(prev, _)| prev.user_key != ik.user_key)
+        {
+            let split_key = ik.user_key.as_slice();
+            let shard_rdels = self
+                .range_dels
+                .clip_to_range(self.part_lo.as_deref(), Some(split_key));
+            self.emit_buf(&shard_rdels)?;
+            self.part_lo = Some(split_key.to_vec());
+        }
+
+        self.buf_bytes += ik.user_key.len() + 8 + val.len();
+        self.buf.push((ik, val));
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(Vec<SstFileMeta>, Vec<PathBuf>)> {
+        while let Some((u_lo, u_hi)) = self.unselected_l1.get(self.barrier_idx) {
+            let shard_rdels = self
+                .range_dels
+                .clip_to_range(self.part_lo.as_deref(), Some(u_lo.as_slice()));
+            if !self.buf.is_empty() || !shard_rdels.is_empty() {
+                self.emit_buf(&shard_rdels)?;
+            }
+            self.part_lo = Some(u_hi.clone());
+            self.barrier_idx += 1;
+        }
+
+        let shard_rdels = self.range_dels.clip_to_range(self.part_lo.as_deref(), None);
+        if !self.buf.is_empty() || !shard_rdels.is_empty() {
+            self.emit_buf(&shard_rdels)?;
+        }
+        Ok((self.metas, self.created_files))
+    }
+
+    fn emit_buf(&mut self, shard_rdels: &[RangeTombstone]) -> Result<()> {
         let mut oldest_blob = u64::MAX;
-        for (ik, raw) in shard {
+        for (ik, raw) in &self.buf {
             if ik.value_type == ValueType::BlobIndex
                 && let Ok(BlobIndex::Blob { file_number, .. }) = BlobIndex::decode(raw)
             {
@@ -1900,26 +2555,21 @@ impl Db {
         } else {
             oldest_blob
         };
-        let shard_lo = shard.first().unwrap().0.user_key.as_slice();
-        let shard_hi = shard.last().unwrap().0.user_key.as_slice();
-        let shard_rdels: Vec<RangeTombstone> = range_dels
-            .iter()
-            .filter(|rd| rd.end.as_slice() >= shard_lo && rd.start.as_slice() <= shard_hi)
-            .cloned()
-            .collect();
-        let sst_num = self.next_file_number;
-        self.next_file_number += 1;
+
+        let sst_num = self.next_file_number.fetch_add(1, Ordering::SeqCst);
+        self.created_files
+            .push(self.dir.join(format!("{sst_num:06}.sst")));
         let built = sst_writer::write_sst_with_sync(
-            &self.dir,
+            self.dir,
             sst_num,
-            cf_id,
-            cf_name,
-            shard,
-            &shard_rdels,
+            self.cf_id,
+            self.cf_name,
+            &self.buf,
+            shard_rdels,
             oldest_blob,
             self.sync_on_flush,
         )?;
-        Ok(SstFileMeta {
+        self.metas.push(SstFileMeta {
             number: built.file_number,
             level: 1,
             file_size: built.file_size,
@@ -1928,9 +2578,26 @@ impl Db {
             smallest_seqno: built.smallest_seqno,
             largest_seqno: built.largest_seqno,
             oldest_blob_file_number: built.oldest_blob_file_number,
-            epoch_number: epoch,
-        })
+            epoch_number: self.epoch,
+        });
+        self.buf.clear();
+        self.buf_bytes = 0;
+        Ok(())
     }
+
+    fn cleanup_uncommitted(&self) {
+        cleanup_paths(&self.created_files);
+    }
+}
+
+fn cleanup_paths(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn is_cancelled_err(err: &Error) -> bool {
+    matches!(err, Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::Interrupted)
 }
 
 struct FlushedMemtable {
@@ -1942,6 +2609,34 @@ struct FlushedMemtable {
 fn write_memtable_files(
     dir: &Path,
     next_file_number: &mut u64,
+    blob_file_size: u64,
+    sync: bool,
+    cf_id: u32,
+    cf_name: &str,
+    epoch: u64,
+    mem_entries: Vec<(InternalKey, MemValue)>,
+    mem_rdels: &[RangeTombstone],
+) -> Result<FlushedMemtable> {
+    let atomic = AtomicU64::new(*next_file_number);
+    let res = write_memtable_files_atomic(
+        dir,
+        &atomic,
+        blob_file_size,
+        sync,
+        cf_id,
+        cf_name,
+        epoch,
+        mem_entries,
+        mem_rdels,
+    );
+    *next_file_number = atomic.load(Ordering::SeqCst);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_memtable_files_atomic(
+    dir: &Path,
+    next_file_number: &AtomicU64,
     blob_file_size: u64,
     sync: bool,
     cf_id: u32,
@@ -1968,8 +2663,7 @@ fn write_memtable_files(
                         finished_blobs.push(stats);
                     }
                     if blob_writer.is_none() {
-                        let blob_file_num = *next_file_number;
-                        *next_file_number += 1;
+                        let blob_file_num = next_file_number.fetch_add(1, Ordering::SeqCst);
                         let bw = BlobFileWriter::create(dir, blob_file_num, cf_id)?;
                         blob_writer = Some(bw);
                     }
@@ -1998,8 +2692,7 @@ fn write_memtable_files(
         .min()
         .unwrap_or(0);
 
-    let sst_num = *next_file_number;
-    *next_file_number += 1;
+    let sst_num = next_file_number.fetch_add(1, Ordering::SeqCst);
     let built = sst_writer::write_sst_with_sync(
         dir,
         sst_num,
@@ -2156,6 +2849,8 @@ fn try_lock_exclusive(file: &File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn exclusive_lock_rejects_second_writer_until_dropped() {
@@ -2184,7 +2879,7 @@ mod tests {
     #[test]
     fn per_file_blob_gc_reclaims_pinned_dead_blob_below_global_threshold() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut db = Db::open_rw(dir.path(), &["default"]).expect("open");
+        let db = Db::open_rw(dir.path(), &["default"]).expect("open");
         let cf_id = db.cf_id("default").expect("cf_id");
 
         // Flush 1: one large 200 KiB "video" blob + one 4 KiB "bitfield" survivor in the same .blob file.
@@ -2226,6 +2921,362 @@ mod tests {
         assert_eq!(
             db.get_cf("default", b"keep/6").expect("get keep"),
             Some(vec![6u8; 200 * 1024])
+        );
+    }
+
+    #[test]
+    fn non_bottommost_l0_to_l1_clips_and_coalesces_range_tombstones_across_rounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open_rw(dir.path(), &["corestore"]).expect("open");
+        db.set_target_sst_size(4 * 1024);
+        db.set_sync_on_flush(false);
+        let cf_id = db.cf_id("corestore").expect("cf_id");
+
+        // Seed an L6 SST to make L0->L1 compaction non-bottommost (matching a RocksDB-migrated
+        // relay DB whose historical SSTs live in L6).
+        {
+            let mut seed = WriteBatch::default();
+            for i in 0u32..40 {
+                seed.put_cf(cf_id, format!("k{i:04}").as_bytes(), b"old-l6-value");
+            }
+            seed.put_cf(cf_id, b"gap:hidden", b"must-stay-hidden-in-l6");
+            db.write_batch(&seed, false).expect("seed write");
+            db.flush_cf("corestore").expect("seed flush");
+            // Move the L0 SST to L6 in memory & MANIFEST to mirror legacy RocksDB L6 placement.
+            let mut state = db.state.write().unwrap();
+            let cf = state.cfs.get_mut("corestore").unwrap();
+            let l0_sst = cf.levels[0].pop().expect("seed l0");
+            while cf.levels.len() <= 6 {
+                cf.levels.push(Vec::new());
+            }
+            let mut meta = l0_sst.meta.clone();
+            meta.level = 6;
+            cf.levels[6].push(Arc::new(OpenedSst {
+                meta,
+                reader: Arc::clone(&l0_sst.reader),
+            }));
+            cf.rebuild_sst_range_dels();
+        }
+
+        // Issue wide range tombstones (including duplicates and a gap tombstone covering
+        // `gap:hidden`) and trigger 4 full rounds of non-bottommost L0->L1 compaction across
+        // many small L1 shards.
+        let payload = vec![0x5Au8; 512];
+        for round in 0u32..4 {
+            for flush in 0u32..L0_COMPACTION_TRIGGER as u32 {
+                let mut b = WriteBatch::default();
+                if flush == 0 {
+                    // Wide overlapping + duplicate tombstones spanning almost the entire keyspace.
+                    b.delete_range_cf(cf_id, b"k0000", b"k0030");
+                    b.delete_range_cf(cf_id, b"k0000", b"k0030");
+                    b.delete_range_cf(cf_id, b"k0010", b"k0035");
+                    b.delete_range_cf(cf_id, b"gap:", b"gap;");
+                }
+                // Newer keys written after tombstones + untouched keys outside tombstones.
+                for j in 0u32..8 {
+                    let idx = flush * 8 + j;
+                    let key = format!("k{:04}", 20 + idx);
+                    b.put_cf(
+                        cf_id,
+                        key.as_bytes(),
+                        &[&payload[..], &round.to_be_bytes()[..]].concat(),
+                    );
+                }
+                db.write_batch(&b, false).expect("round write");
+                db.flush_cf("corestore").expect("round flush");
+            }
+            assert_eq!(db.l0_file_count("corestore").unwrap(), 0);
+        }
+
+        let l1_count = db.l1_file_count("corestore").unwrap();
+        let total_rdels = db.total_sst_range_tombstone_count("corestore").unwrap();
+        assert!(
+            l1_count >= 5,
+            "expected multi-shard L1 (>= 5 shards), got {l1_count}"
+        );
+        // Without clipping + coalescing, 4 rounds across >= 5 shards would explode to 5^4+ copies.
+        // With clipping + coalescing, each tombstone span splits at most once per shard boundary.
+        assert!(
+            total_rdels <= l1_count * 4,
+            "range tombstone amplification detected: {total_rdels} tombstones across {l1_count} L1 shards"
+        );
+
+        // Visibility invariants:
+        // 1. L6 keys under wide tombstones without newer writes remain hidden.
+        for i in 0u32..20 {
+            let key = format!("k{i:04}");
+            assert_eq!(
+                db.get_cf("corestore", key.as_bytes()).unwrap(),
+                None,
+                "deleted L6 key {key} resurrected"
+            );
+        }
+        // 2. Gap tombstone with zero surviving L1 keys still hides L6 key.
+        assert_eq!(
+            db.get_cf("corestore", b"gap:hidden").unwrap(),
+            None,
+            "gap range tombstone was dropped and resurrected L6 key"
+        );
+        // 3. Newer writes over tombstones remain visible with latest round's value.
+        for idx in 20u32..84 {
+            let key = format!("k{idx:04}");
+            let expected = [&payload[..], &3u32.to_be_bytes()[..]].concat();
+            assert_eq!(
+                db.get_cf("corestore", key.as_bytes()).unwrap().as_deref(),
+                Some(expected.as_slice()),
+                "live key {key} missing or stale"
+            );
+        }
+        // 4. L1 SSTs remain non-overlapping.
+        {
+            let state = db.state.read().unwrap();
+            let cf = state.cf("corestore").unwrap();
+            assert!(
+                !cf.l1_has_overlap,
+                "L1 must remain strictly non-overlapping"
+            );
+        }
+    }
+
+    #[test]
+    fn high_volume_overlapping_range_tombstones_compact_rapidly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open_rw(dir.path(), &["corestore"]).expect("open");
+        db.set_sync_on_flush(false);
+        let cf_id = db.cf_id("corestore").expect("cf_id");
+
+        let mut batch = WriteBatch::default();
+        for i in 0u32..5_000 {
+            batch.put_cf(cf_id, format!("key/{i:06}").as_bytes(), b"v1");
+        }
+        db.write_batch(&batch, false).expect("write keys");
+        db.flush_cf("corestore").expect("flush keys");
+
+        // Write 4,000 overlapping/duplicate range tombstones covering [key/000000, key/004000).
+        let mut del = WriteBatch::default();
+        for i in 0u32..4_000 {
+            let lo = (i % 500) * 4;
+            let hi = (lo + 2000).min(4000);
+            del.delete_range_cf(
+                cf_id,
+                format!("key/{lo:06}").as_bytes(),
+                format!("key/{hi:06}").as_bytes(),
+            );
+        }
+        del.delete_range_cf(cf_id, b"key/000000", b"key/004000");
+        db.write_batch(&del, false).expect("write rdels");
+        db.flush_cf("corestore").expect("flush rdels");
+
+        let start = Instant::now();
+        db.compact_cf("corestore", false).expect("compact");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "compaction with 5k keys x 4k overlapping tombstones took too long: {elapsed:?}"
+        );
+
+        assert_eq!(db.total_sst_range_tombstone_count("corestore").unwrap(), 0);
+        assert_eq!(db.get_cf("corestore", b"key/000000").unwrap(), None);
+        assert_eq!(db.get_cf("corestore", b"key/003999").unwrap(), None);
+        assert_eq!(
+            db.get_cf("corestore", b"key/004000").unwrap().as_deref(),
+            Some(b"v1".as_slice())
+        );
+        let remaining = db
+            .scan_cf("corestore", None, None, ScanDirection::Forward)
+            .unwrap();
+        assert_eq!(remaining.len(), 1_000);
+    }
+
+    #[test]
+    fn concurrent_reads_and_scans_proceed_during_compaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(Db::open_rw(dir.path(), &["corestore"]).expect("open"));
+        db.set_target_sst_size(32 * 1024);
+        db.set_sync_on_flush(false);
+        let cf_id = db.cf_id("corestore").expect("cf_id");
+
+        let blob = vec![0x77u8; 8 * 1024];
+        for f in 0u32..4 {
+            let mut b = WriteBatch::default();
+            for i in 0u32..64 {
+                let key = format!("k/{f:02}/{i:04}");
+                b.put_cf(cf_id, key.as_bytes(), &blob);
+            }
+            db.write_batch(&b, false).expect("write");
+            db.flush_cf("corestore").expect("flush");
+        }
+
+        let start_barrier = Arc::new(Barrier::new(2));
+        let done = Arc::new(AtomicBool::new(false));
+        let compact_db = Arc::clone(&db);
+        let compact_barrier = Arc::clone(&start_barrier);
+        let compact_done = Arc::clone(&done);
+
+        let compactor = std::thread::spawn(move || {
+            compact_barrier.wait();
+            for _ in 0..3 {
+                compact_db.compact_cf("corestore", true).expect("compact");
+            }
+            compact_done.store(true, Ordering::Release);
+        });
+
+        start_barrier.wait();
+        let mut reads = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+            let got = db
+                .get_cf("corestore", b"k/00/0000")
+                .expect("concurrent get");
+            assert_eq!(got.as_deref(), Some(blob.as_slice()));
+            let scan = db
+                .scan_cf(
+                    "corestore",
+                    Some(b"k/01/0000"),
+                    Some(b"k/01/0005"),
+                    ScanDirection::Forward,
+                )
+                .expect("concurrent scan");
+            assert_eq!(scan.len(), 5);
+            reads += 1;
+        }
+        compactor.join().expect("compactor join");
+        assert!(
+            reads > 0,
+            "expected concurrent readers to complete while compaction was running"
+        );
+    }
+
+    #[test]
+    fn cancel_compaction_stops_cleanly_without_poisoning_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open_rw(dir.path(), &["corestore"]).expect("open");
+        db.set_sync_on_flush(false);
+        let cf_id = db.cf_id("corestore").expect("cf_id");
+
+        let mut b = WriteBatch::default();
+        b.put_cf(cf_id, b"a", b"1");
+        db.write_batch(&b, false).expect("write");
+        db.flush_cf("corestore").expect("flush");
+
+        db.cancel_compaction();
+        let err = db
+            .compact_cf("corestore", true)
+            .expect_err("cancelled compaction should return Interrupted");
+        assert!(is_cancelled_err(&err), "expected Interrupted, got {err:?}");
+
+        // Writes and reads still work cleanly (DB was not poisoned).
+        let mut b2 = WriteBatch::default();
+        b2.put_cf(cf_id, b"b", b"2");
+        db.write_batch(&b2, false).expect("write after cancel");
+        assert_eq!(
+            db.get_cf("corestore", b"a").unwrap().as_deref(),
+            Some(b"1".as_slice())
+        );
+        assert_eq!(
+            db.get_cf("corestore", b"b").unwrap().as_deref(),
+            Some(b"2".as_slice())
+        );
+    }
+
+    #[test]
+    fn sentinel_boundary_shards_do_not_chain_select_during_l0_to_l1_compaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open_rw(dir.path(), &["corestore"]).expect("open");
+        db.set_target_sst_size(4 * 1024);
+        db.set_sync_on_flush(false);
+        let cf_id = db.cf_id("corestore").expect("cf_id");
+
+        // Place one SST in L6 so L0->L1 compaction is non-bottommost and retains clipped
+        // range tombstones on shard boundaries.
+        {
+            let mut seed = WriteBatch::default();
+            seed.put_cf(cf_id, b"k0000", b"l6-old");
+            db.write_batch(&seed, false).expect("seed");
+            db.flush_cf("corestore").expect("seed flush");
+            let mut state = db.state.write().unwrap();
+            let cf = state.cfs.get_mut("corestore").unwrap();
+            let l0_sst = cf.levels[0].pop().expect("seed l0");
+            while cf.levels.len() <= 6 {
+                cf.levels.push(Vec::new());
+            }
+            let mut meta = l0_sst.meta.clone();
+            meta.level = 6;
+            cf.levels[6].push(Arc::new(OpenedSst {
+                meta,
+                reader: Arc::clone(&l0_sst.reader),
+            }));
+            cf.rebuild_sst_range_dels();
+        }
+
+        // Write a wide range tombstone spanning multiple L1 shards plus enough keys after it
+        // to split into >= 4 L1 shards sharing RangeDeletion sentinel boundaries.
+        let payload = vec![0x22u8; 512];
+        for flush in 0..L0_COMPACTION_TRIGGER {
+            let mut b = WriteBatch::default();
+            if flush == 0 {
+                b.delete_range_cf(cf_id, b"k0000", b"k9999");
+            }
+            for j in 0..8 {
+                let idx = flush * 8 + j;
+                b.put_cf(cf_id, format!("k{idx:04}").as_bytes(), &payload);
+            }
+            db.write_batch(&b, false).expect("write");
+            db.flush_cf("corestore").expect("flush");
+        }
+        assert_eq!(db.l0_file_count("corestore").unwrap(), 0);
+
+        let before_l1: Vec<(u64, bool)> = {
+            let state = db.state.read().unwrap();
+            let cf = state.cf("corestore").unwrap();
+            assert!(!cf.l1_has_overlap, "split L1 must be non-overlapping");
+            cf.levels[1]
+                .iter()
+                .map(|s| (s.meta.number, is_range_del_sentinel(&s.meta.largest)))
+                .collect()
+        };
+        assert!(
+            before_l1.len() >= 4,
+            "expected >= 4 L1 shards, got {}",
+            before_l1.len()
+        );
+        assert!(
+            before_l1[..before_l1.len() - 1]
+                .iter()
+                .all(|(_, is_sent)| *is_sent),
+            "expected adjacent shards to split on RangeDeletion sentinel boundaries: {before_l1:?}"
+        );
+
+        // Trigger a second L0->L1 compaction touching ONLY the first key (`k0000`) in shard 0.
+        for round in 0..L0_COMPACTION_TRIGGER {
+            let mut b = WriteBatch::default();
+            b.put_cf(cf_id, b"k0000", format!("updated-{round}").as_bytes());
+            db.write_batch(&b, false).expect("update k0000");
+            db.flush_cf("corestore").expect("flush k0000");
+        }
+        assert_eq!(db.l0_file_count("corestore").unwrap(), 0);
+
+        let after_l1_nums: HashSet<u64> = {
+            let state = db.state.read().unwrap();
+            let cf = state.cf("corestore").unwrap();
+            cf.levels[1].iter().map(|s| s.meta.number).collect()
+        };
+        let preserved_tail = before_l1[1..]
+            .iter()
+            .filter(|(num, _)| after_l1_nums.contains(num))
+            .count();
+        assert_eq!(
+            preserved_tail,
+            before_l1.len() - 1,
+            "all downstream sentinel-split L1 shards must remain untouched (no chain-selection); before={before_l1:?} after={after_l1_nums:?}"
+        );
+        assert_eq!(
+            db.get_cf("corestore", b"k0000").unwrap().as_deref(),
+            Some(format!("updated-{}", L0_COMPACTION_TRIGGER - 1).as_bytes())
+        );
+        assert_eq!(
+            db.get_cf("corestore", b"k0063").unwrap().as_deref(),
+            Some(payload.as_slice())
         );
     }
 }
