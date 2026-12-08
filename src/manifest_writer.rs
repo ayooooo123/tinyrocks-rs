@@ -1,10 +1,12 @@
 //! RocksDB `MANIFEST-*` `VersionEdit` encoder and atomic `CURRENT` / manifest appender.
 
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 
 use crate::Result;
 use crate::coding::{put_length_prefixed_slice, put_varint32, put_varint64};
+use crate::fs_ops::{self, HookedFile, IoTarget};
 use crate::log::LogWriter;
 use crate::manifest::SstFileMeta;
 
@@ -141,14 +143,7 @@ fn put_custom_varint(dst: &mut Vec<u8>, tag: u32, val: u64) {
 /// Best-effort directory fsync so newly created/renamed SST, blob, and CURRENT entries
 /// survive sudden power loss.
 pub fn sync_dir(dir: &Path) {
-    #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
+    let _ = fs_ops::sync_dir(dir);
 }
 
 /// Appends one or more `VersionEditBuilder` records to the active `MANIFEST-*` and syncs it.
@@ -171,7 +166,8 @@ pub fn append_edits_with_sync(
     let path = db_dir.join(manifest_name);
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
     let initial_len = file.metadata()?.len() as usize;
-    let mut lw = LogWriter::new(file, initial_len);
+    let hooked = HookedFile::new(file, &path, IoTarget::Manifest);
+    let mut lw = LogWriter::new(hooked, initial_len);
     for edit in edits {
         lw.add_record(&edit.encode())?;
     }
@@ -219,15 +215,20 @@ pub fn create_new_manifest(db_dir: &Path, cf_names: &[&str]) -> Result<String> {
 
     // Atomically write CURRENT -> "MANIFEST-000001\n".
     let tmp = db_dir.join("CURRENT.tmp");
-    std::fs::write(&tmp, format!("{manifest_name}\n"))?;
-    File::open(&tmp)?.sync_data()?;
-    std::fs::rename(&tmp, db_dir.join("CURRENT"))?;
+    {
+        let mut f = HookedFile::new(File::create(&tmp)?, &tmp, IoTarget::CurrentTmp);
+        f.write_all(format!("{manifest_name}\n").as_bytes())?;
+        f.sync_data()?;
+    }
+    let current = db_dir.join("CURRENT");
+    fs_ops::rename(&tmp, &current, IoTarget::Current)?;
 
     // Write minimal IDENTITY file if absent.
     let id_path = db_dir.join("IDENTITY");
     if !id_path.exists() {
-        std::fs::write(&id_path, "00000000-0000-4000-8000-000000000001\n")?;
-        File::open(&id_path)?.sync_data()?;
+        let mut f = HookedFile::new(File::create(&id_path)?, &id_path, IoTarget::Identity);
+        f.write_all(b"00000000-0000-4000-8000-000000000001\n")?;
+        f.sync_data()?;
     }
     sync_dir(db_dir);
 

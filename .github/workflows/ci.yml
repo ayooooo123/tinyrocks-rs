@@ -18,7 +18,9 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --lib -- -D warnings
+      - run: cargo clippy --features fault-injection --test durability_boundaries -- -D warnings
       - run: cargo test --lib
+      - run: cargo test --features fault-injection --test durability_boundaries
   oracle:
     runs-on: ubuntu-latest
     steps:
@@ -28,4 +30,6 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --features fault-injection --all-targets -- -D warnings
       - run: cargo test --release --test rocksdb_interop -- --test-threads=1
+      - run: cargo test --release --features fault-injection --test durability_boundaries

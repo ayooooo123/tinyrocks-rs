@@ -7,6 +7,9 @@ license = "MIT OR Apache-2.0"
 description = "Minimal pure-Rust RocksDB 10.x on-disk compatible LSM storage engine"
 publish = false
 
+[features]
+fault-injection = []
+
 [dependencies]
 crc32c = "0.6"
 xxhash-rust = { version = "0.8", features = ["xxh3", "xxh32", "xxh64"] }
@@ -14,5 +17,9 @@ xxhash-rust = { version = "0.8", features = ["xxh3", "xxh32", "xxh64"] }
 [dev-dependencies]
 rocksdb = { version = "0.24", default-features = false, features = ["snappy", "bindgen-runtime"] }
 tempfile = "3"
+
+[[test]]
+name = "durability_boundaries"
+required-features = ["fault-injection"]
 
 [workspace]

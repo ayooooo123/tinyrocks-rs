@@ -7,6 +7,7 @@
 pub mod blob;
 pub mod bloom;
 pub mod coding;
+pub(crate) mod fs_ops;
 pub mod keys;
 pub mod log;
 pub mod manifest;
@@ -17,6 +18,9 @@ pub mod snappy;
 pub mod sst;
 pub mod sst_writer;
 pub mod wal;
+
+#[cfg(any(test, feature = "fault-injection"))]
+pub use fs_ops::fault_injection;
 
 use std::fmt;
 

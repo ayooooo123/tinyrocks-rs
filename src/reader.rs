@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::blob::{self, BlobFileReader, BlobFileWriter, BlobIndex};
 use crate::coding::CompressionType;
+use crate::fs_ops::{self, HookedFile, IoTarget};
 use crate::keys::{InternalKey, ParsedInternalKey, ValueType};
 use crate::log::LogWriter;
 use crate::manifest::{BlobFileMeta, SstFileMeta, VersionState};
@@ -127,7 +128,7 @@ pub struct Db {
     last_sequence: u64,
     active_wal_number: u64,
     live_wals: Vec<u64>,
-    wal_writer: Option<LogWriter<BufWriter<File>>>,
+    wal_writer: Option<LogWriter<BufWriter<HookedFile>>>,
     cfs: BTreeMap<String, ColumnFamilyEngine>,
     cf_id_to_name: HashMap<u32, String>,
     blob_readers: Mutex<HashMap<u64, Arc<BlobFileReader>>>,
@@ -241,11 +242,15 @@ impl Db {
 
         // Repair a crash-truncated MANIFEST tail before appending any new VersionEdits.
         if !read_only && version.manifest_valid_len < version.manifest_file_len {
-            let mf = OpenOptions::new()
-                .write(true)
-                .open(dir.join(&manifest_name))?;
-            mf.set_len(version.manifest_valid_len as u64)?;
-            mf.sync_data()?;
+            let mf_path = dir.join(&manifest_name);
+            let mf = OpenOptions::new().write(true).open(&mf_path)?;
+            fs_ops::set_len(
+                &mf,
+                &mf_path,
+                IoTarget::Manifest,
+                version.manifest_valid_len as u64,
+            )?;
+            fs_ops::sync_data(&mf, &mf_path, IoTarget::Manifest)?;
             manifest_writer::sync_dir(dir);
         }
 
@@ -357,11 +362,16 @@ impl Db {
         } else {
             let wal_num = next_file_number;
             next_file_number += 1;
-            let wal_file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(dir.join(format!("{wal_num:06}.log")))?;
+            let wal_path = dir.join(format!("{wal_num:06}.log"));
+            let wal_file = HookedFile::new(
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&wal_path)?,
+                &wal_path,
+                IoTarget::Wal,
+            );
             cleanup_orphan_files(dir, &cfs, wal_num);
             let min_cf_log = cfs.values().map(|c| c.log_number).min().unwrap_or(0);
             let mut live: Vec<u64> = wal_files
@@ -646,11 +656,16 @@ impl Db {
         // Rotate WAL so RocksDB knows all flushed ops are <= new_wal_num.
         let new_wal_num = self.next_file_number;
         self.next_file_number += 1;
-        let new_wal_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(self.dir.join(format!("{new_wal_num:06}.log")))?;
+        let new_wal_path = self.dir.join(format!("{new_wal_num:06}.log"));
+        let new_wal_file = HookedFile::new(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&new_wal_path)?,
+            &new_wal_path,
+            IoTarget::Wal,
+        );
         self.wal_writer = Some(LogWriter::new(
             BufWriter::with_capacity(WAL_BUF_BYTES, new_wal_file),
             0,
@@ -753,7 +768,7 @@ impl Db {
         let dir = &self.dir;
         self.live_wals.retain(|&num| {
             if num < min_cf_log && num != new_wal_num {
-                let _ = std::fs::remove_file(dir.join(format!("{num:06}.log")));
+                let _ = fs_ops::remove_file(&dir.join(format!("{num:06}.log")), IoTarget::Wal);
                 false
             } else {
                 true
@@ -980,11 +995,11 @@ impl Db {
         };
 
         for (_, sst_num) in deleted_ssts {
-            let _ = std::fs::remove_file(self.dir.join(format!("{sst_num:06}.sst")));
+            let _ = fs_ops::remove_file(&self.dir.join(format!("{sst_num:06}.sst")), IoTarget::Sst);
         }
         for bnum in &dead_blob_files {
             self.blob_readers.lock().unwrap().remove(bnum);
-            let _ = std::fs::remove_file(self.dir.join(format!("{bnum:06}.blob")));
+            let _ = fs_ops::remove_file(&self.dir.join(format!("{bnum:06}.blob")), IoTarget::Blob);
         }
 
         Ok(())
@@ -1299,11 +1314,11 @@ impl Db {
         };
 
         for (_, sst_num) in deleted_ssts {
-            let _ = std::fs::remove_file(self.dir.join(format!("{sst_num:06}.sst")));
+            let _ = fs_ops::remove_file(&self.dir.join(format!("{sst_num:06}.sst")), IoTarget::Sst);
         }
         for bnum in &dead_blob_files {
             self.blob_readers.lock().unwrap().remove(bnum);
-            let _ = std::fs::remove_file(self.dir.join(format!("{bnum:06}.blob")));
+            let _ = fs_ops::remove_file(&self.dir.join(format!("{bnum:06}.blob")), IoTarget::Blob);
         }
 
         Ok(())
