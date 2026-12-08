@@ -1429,10 +1429,11 @@ fn round2_7_explicit_wal_sync_covers_rotated_still_live_wal() {
     {
         let synced = Rc::clone(&synced_wals);
         let _guard = install_hook(move |ev| {
-            if ev.op == IoOp::SyncData && ev.target == IoTarget::Wal {
-                if let Some(name) = ev.path.file_name().and_then(|n| n.to_str()) {
-                    synced.borrow_mut().push(name.to_string());
-                }
+            if ev.op == IoOp::SyncData
+                && ev.target == IoTarget::Wal
+                && let Some(name) = ev.path.file_name().and_then(|n| n.to_str())
+            {
+                synced.borrow_mut().push(name.to_string());
             }
             FaultAction::Continue
         });
