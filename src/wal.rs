@@ -92,21 +92,23 @@ pub fn replay_wal_file(
     memtable: &mut MemTable,
     max_seqno: &mut u64,
 ) -> Result<()> {
-    replay_wal_file_with_tail_tolerance(data, target_cf, memtable, max_seqno, true)
+    let _ = replay_wal_file_with_valid_len(data, target_cf, memtable, max_seqno, true)?;
+    Ok(())
 }
 
-/// Replays one WAL file into `memtable`, keeping only ops targeting `target_cf`.
+/// Replays one WAL file into `memtable` and returns the byte offset immediately after the
+/// last complete valid logical record.
 ///
 /// Only the newest active WAL file should pass `allow_truncated_tail = true`; older
 /// rotated WAL files must pass `false` so any truncation surfaces as corruption.
-pub fn replay_wal_file_with_tail_tolerance(
+pub(crate) fn replay_wal_file_with_valid_len(
     data: &[u8],
     target_cf: u32,
     memtable: &mut MemTable,
     max_seqno: &mut u64,
     allow_truncated_tail: bool,
-) -> Result<()> {
-    let records = log::read_records(data, allow_truncated_tail)?;
+) -> Result<usize> {
+    let (records, valid_len) = log::read_records_with_valid_len(data, allow_truncated_tail)?;
     for rec in records {
         if rec.len() < WRITE_BATCH_HEADER_SIZE {
             return Err(Error::Corruption(
@@ -221,5 +223,5 @@ pub fn replay_wal_file_with_tail_tolerance(
             seqno += 1;
         }
     }
-    Ok(())
+    Ok(valid_len)
 }

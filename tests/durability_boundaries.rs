@@ -1037,3 +1037,442 @@ fn power_loss_simulator_all_flush_and_compaction_boundaries() {
         );
     }
 }
+
+#[test]
+fn round2_1_torn_wal_repaired_on_reopen_survives_second_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
+        let cf = db.cf_id(CF).expect("cf_id");
+        write_and_sync_wal(&mut db, cf, &[(b"key/a", b"val-a")]);
+    }
+
+    // Append a physically short 4-byte torn header to the active WAL.
+    let wals = list_ext(dir.path(), "log");
+    let first_wal = dir.path().join(wals.last().expect("active wal"));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&first_wal)
+        .expect("open wal")
+        .write_all(&[0x11, 0x22, 0x33, 0x44])
+        .expect("append torn header");
+
+    // First writable reopen recovers key/a, repairs the torn WAL tail, and opens a newer WAL.
+    {
+        let mut db = Db::open_rw(dir.path(), &[CF]).expect("first reopen");
+        assert_eq!(
+            db.get_cf(CF, b"key/a").expect("get a").as_deref(),
+            Some(b"val-a".as_slice())
+        );
+        let cf = db.cf_id(CF).expect("cf_id");
+        write_and_sync_wal(&mut db, cf, &[(b"key/b", b"val-b")]);
+    }
+
+    // Second reopen: the first WAL is now an older WAL; it must open cleanly with both A and B.
+    let db = Db::open_rw(dir.path(), &[CF]).expect("second reopen must succeed");
+    assert_eq!(
+        db.get_cf(CF, b"key/a").expect("get a").as_deref(),
+        Some(b"val-a".as_slice())
+    );
+    assert_eq!(
+        db.get_cf(CF, b"key/b").expect("get b").as_deref(),
+        Some(b"val-b".as_slice())
+    );
+}
+
+#[test]
+fn round2_2_genuine_torn_tail_with_embedded_log_frame_reopens_cleanly() {
+    use tinyrocks::log::{LogWriter, read_records_with_valid_len};
+
+    // Build a valid CRC-checked RocksDB log frame to embed as arbitrary user payload bytes.
+    let mut embedded_frame = Vec::new();
+    {
+        let mut inner = LogWriter::new(&mut embedded_frame, 0);
+        inner.add_record(b"embedded-log-payload").expect("inner");
+        inner.flush().expect("flush");
+    }
+
+    // Write record 1 + record 2 whose payload starts with `embedded_frame` plus trailing bytes,
+    // then physically cut record 2 off right at the end of `embedded_frame`.
+    let mut full_log = Vec::new();
+    let rec1_end;
+    {
+        let mut lw = LogWriter::new(&mut full_log, 0);
+        lw.add_record(b"first-valid-record").expect("rec1");
+        lw.flush().expect("flush rec1");
+        rec1_end = lw.into_inner().len();
+    }
+    let mut payload2 = embedded_frame.clone();
+    payload2.extend_from_slice(b"trailing-bytes-cut-off-by-crash");
+    {
+        let mut lw = LogWriter::new(&mut full_log, rec1_end);
+        lw.add_record(&payload2).expect("rec2");
+        lw.flush().expect("flush rec2");
+    }
+    // Truncate inside record 2 immediately after the embedded valid frame.
+    let cut_len = rec1_end + HEADER_SIZE + embedded_frame.len();
+    full_log.truncate(cut_len);
+
+    let (records, valid_len) =
+        read_records_with_valid_len(&full_log, true).expect("genuine torn tail must succeed");
+    assert_eq!(records, vec![b"first-valid-record".to_vec()]);
+    assert_eq!(valid_len, rec1_end);
+
+    // Also verify end-to-end through a real DB WAL containing an embedded log frame in a torn value.
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
+        let cf = db.cf_id(CF).expect("cf_id");
+        write_and_sync_wal(&mut db, cf, &[(b"committed", b"ok")]);
+    }
+    let wals = list_ext(dir.path(), "log");
+    let wal_path = dir.path().join(wals.last().expect("wal"));
+    let orig_len = fs::metadata(&wal_path).expect("stat").len() as usize;
+    let mut torn_rec = Vec::new();
+    {
+        let mut lw = LogWriter::new(&mut torn_rec, orig_len);
+        lw.add_record(&payload2).expect("rec");
+        lw.flush().expect("flush");
+    }
+    torn_rec.truncate(HEADER_SIZE + embedded_frame.len());
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&wal_path)
+        .expect("open wal")
+        .write_all(&torn_rec)
+        .expect("append torn wal");
+
+    let reopened = Db::open_rw(dir.path(), &[CF]).expect("reopen with embedded-frame torn WAL");
+    assert_eq!(
+        reopened.get_cf(CF, b"committed").expect("get").as_deref(),
+        Some(b"ok".as_slice())
+    );
+}
+
+#[test]
+fn round2_3_writable_reopen_syncs_manifest_before_unlinking_old_wal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
+    let cf = db.cf_id(CF).expect("cf_id");
+    write_and_sync_wal(&mut db, cf, &[(b"k1", b"v1")]);
+    let old_wals = list_ext(dir.path(), "log");
+    assert!(!old_wals.is_empty());
+
+    // Flush writes SST + dir sync + complete MANIFEST edit, then fails MANIFEST SyncData AND
+    // rollback SetLen, leaving the complete edit in the OS page cache without a durable sync.
+    let flush_res = {
+        let _guard = install_hook(|ev| {
+            if ev.target == IoTarget::Manifest && matches!(ev.op, IoOp::SyncData | IoOp::SetLen) {
+                return FaultAction::Fail(ErrorKind::Other);
+            }
+            FaultAction::Continue
+        });
+        db.flush_cf(CF)
+    };
+    assert!(
+        flush_res.is_err(),
+        "flush_cf must fail when MANIFEST sync fails"
+    );
+    drop(db);
+
+    // Reopen writable while MANIFEST SyncData fails: open_rw MUST fail before unlinking the old WAL.
+    let unlinked_wal = Rc::new(RefCell::new(false));
+    let reopen_res = {
+        let unlinked = Rc::clone(&unlinked_wal);
+        let _guard = install_hook(move |ev| {
+            if ev.op == IoOp::RemoveFile && ev.target == IoTarget::Wal {
+                *unlinked.borrow_mut() = true;
+            }
+            if ev.op == IoOp::SyncData && ev.target == IoTarget::Manifest {
+                return FaultAction::Fail(ErrorKind::Other);
+            }
+            FaultAction::Continue
+        });
+        Db::open_rw(dir.path(), &[CF])
+    };
+    assert!(
+        reopen_res.is_err(),
+        "writable reopen must sync the selected MANIFEST before retiring old files"
+    );
+    assert!(
+        !*unlinked_wal.borrow(),
+        "writable reopen must NOT unlink old WAL when MANIFEST sync fails"
+    );
+    for wal in &old_wals {
+        assert!(
+            dir.path().join(wal).exists(),
+            "old WAL {wal} must still exist after failed MANIFEST sync on reopen"
+        );
+    }
+
+    // With MANIFEST sync restored, reopen succeeds and preserves k1.
+    let recovered = Db::open_rw(dir.path(), &[CF]).expect("clean reopen");
+    assert_eq!(
+        recovered.get_cf(CF, b"k1").expect("k1").as_deref(),
+        Some(b"v1".as_slice())
+    );
+}
+
+#[test]
+fn round2_4_failed_first_manifest_write_does_not_poison_next_open() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // First open fails with a short MANIFEST write and failed rollback SetLen, leaving a torn
+    // unpublished MANIFEST-000001 and no CURRENT file.
+    let first_open = {
+        let _guard = install_hook(|ev| {
+            if ev.op == IoOp::Write && ev.target == IoTarget::Manifest {
+                return FaultAction::ShortWrite {
+                    prefix_bytes: 11,
+                    kind: ErrorKind::Other,
+                };
+            }
+            if ev.op == IoOp::SetLen && ev.target == IoTarget::Manifest {
+                return FaultAction::Fail(ErrorKind::Other);
+            }
+            FaultAction::Continue
+        });
+        Db::open_rw(dir.path(), &[CF])
+    };
+    assert!(
+        first_open.is_err(),
+        "first open must fail on short manifest write"
+    );
+    assert!(
+        !dir.path().join("CURRENT").exists(),
+        "CURRENT must not exist after failed first manifest write"
+    );
+
+    // Next open must recover cleanly instead of appending after the unpublished torn bytes.
+    let mut db = Db::open_rw(dir.path(), &[CF])
+        .expect("reopen after failed first manifest write must succeed");
+    let cf = db.cf_id(CF).expect("cf_id");
+    write_and_sync_wal(&mut db, cf, &[(b"init/1", b"ok")]);
+    db.flush_cf(CF).expect("flush");
+    drop(db);
+
+    let reopened = Db::open_rw(dir.path(), &[CF]).expect("second reopen");
+    assert_eq!(
+        reopened.get_cf(CF, b"init/1").expect("get").as_deref(),
+        Some(b"ok".as_slice())
+    );
+}
+
+#[test]
+fn round2_6_incremental_l0_to_l1_compaction_syncs_before_manifest_and_unlinks_after() {
+    // Part A: verify exact sync ordering when the 8th L0 flush triggers `compact_l0_to_l1`.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
+        let cf = db.cf_id(CF).expect("cf_id");
+
+        for i in 0u8..7 {
+            let k = format!("inc/{i:02}");
+            let v = format!("val-{i:02}");
+            write_and_sync_wal(&mut db, cf, &[(k.as_bytes(), v.as_bytes())]);
+            db.flush_cf(CF).expect("flush 0..7");
+        }
+        assert_eq!(db.l0_file_count(CF).expect("l0 count"), 7);
+
+        write_and_sync_wal(&mut db, cf, &[(b"inc/07", b"val-07")]);
+
+        let events: Rc<RefCell<Vec<IoEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let evs = Rc::clone(&events);
+            let _guard = install_hook(move |ev| {
+                evs.borrow_mut().push(ev.clone());
+                FaultAction::Continue
+            });
+            db.flush_cf(CF)
+                .expect("8th flush triggers L0->L1 compaction");
+        }
+        assert_eq!(db.l0_file_count(CF).expect("l0 cleared"), 0);
+        assert!(db.l1_file_count(CF).expect("l1 created") >= 1);
+
+        // Slice events after the flush's WAL unlink to inspect `compact_l0_to_l1` alone.
+        let evs = events.borrow();
+        let wal_unlink = evs
+            .iter()
+            .position(|e| e.op == IoOp::RemoveFile && e.target == IoTarget::Wal)
+            .expect("8th flush must unlink obsolete WAL");
+        let comp = &evs[wal_unlink + 1..];
+
+        let idx_sst_sync = comp
+            .iter()
+            .position(|e| e.op == IoOp::SyncData && e.target == IoTarget::Sst)
+            .expect("compact_l0_to_l1 must sync_data new L1 SST");
+        let idx_manifest_write = comp
+            .iter()
+            .position(|e| e.op == IoOp::Write && e.target == IoTarget::Manifest)
+            .expect("compact_l0_to_l1 must write MANIFEST");
+        let idx_pre_dir_sync = comp
+            .iter()
+            .enumerate()
+            .find(|(i, e)| *i > idx_sst_sync && *i < idx_manifest_write && e.op == IoOp::SyncDir)
+            .map(|(i, _)| i)
+            .expect(
+                "compact_l0_to_l1 must sync_dir after L1 SST creation and BEFORE MANIFEST write",
+            );
+        let idx_manifest_sync = comp
+            .iter()
+            .enumerate()
+            .find(|(i, e)| {
+                *i > idx_manifest_write && e.op == IoOp::SyncData && e.target == IoTarget::Manifest
+            })
+            .map(|(i, _)| i)
+            .expect("compact_l0_to_l1 must sync_data MANIFEST");
+        let idx_post_dir_sync = comp
+            .iter()
+            .enumerate()
+            .find(|(i, e)| *i > idx_manifest_sync && e.op == IoOp::SyncDir)
+            .map(|(i, _)| i)
+            .expect("compact_l0_to_l1 must sync_dir after MANIFEST sync");
+        let idx_first_sst_unlink = comp
+            .iter()
+            .position(|e| e.op == IoOp::RemoveFile && e.target == IoTarget::Sst)
+            .expect("compact_l0_to_l1 must unlink L0 SSTs after MANIFEST sync");
+
+        assert!(idx_sst_sync < idx_pre_dir_sync);
+        assert!(idx_pre_dir_sync < idx_manifest_write);
+        assert!(idx_manifest_write < idx_manifest_sync);
+        assert!(idx_manifest_sync < idx_post_dir_sync);
+        assert!(idx_post_dir_sync < idx_first_sst_unlink);
+    }
+
+    // Part B: fail `compact_l0_to_l1`'s pre-MANIFEST SyncDir (3rd SyncDir during the 8th flush)
+    // and verify zero L0 SSTs are unlinked and all 8 flushed batches survive reopen.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
+        let cf = db.cf_id(CF).expect("cf_id");
+        for i in 0u8..7 {
+            let k = format!("inc/{i:02}");
+            let v = format!("val-{i:02}");
+            write_and_sync_wal(&mut db, cf, &[(k.as_bytes(), v.as_bytes())]);
+            db.flush_cf(CF).expect("flush 0..7");
+        }
+        write_and_sync_wal(&mut db, cf, &[(b"inc/07", b"val-07")]);
+
+        let unlinked_sst = Rc::new(RefCell::new(false));
+        let dir_syncs = Rc::new(RefCell::new(0usize));
+        let res = {
+            let unlinked = Rc::clone(&unlinked_sst);
+            let syncs = Rc::clone(&dir_syncs);
+            let _guard = install_hook(move |ev| {
+                if ev.op == IoOp::RemoveFile && ev.target == IoTarget::Sst {
+                    *unlinked.borrow_mut() = true;
+                }
+                if ev.op == IoOp::SyncDir {
+                    let mut n = syncs.borrow_mut();
+                    *n += 1;
+                    // 1 = flush pre-manifest SyncDir, 2 = flush post-manifest SyncDir,
+                    // 3 = compact_l0_to_l1 pre-manifest SyncDir.
+                    if *n == 3 {
+                        return FaultAction::Fail(ErrorKind::Other);
+                    }
+                }
+                FaultAction::Continue
+            });
+            db.flush_cf(CF)
+        };
+        assert!(
+            res.is_err(),
+            "compact_l0_to_l1 must fail when its pre-MANIFEST SyncDir fails"
+        );
+        assert!(
+            !*unlinked_sst.borrow(),
+            "compact_l0_to_l1 must NOT unlink input SSTs when pre-MANIFEST SyncDir fails"
+        );
+        drop(db);
+
+        let reopened = Db::open_rw(dir.path(), &[CF]).expect("reopen after failed L0->L1");
+        for i in 0u8..8 {
+            let k = format!("inc/{i:02}");
+            let v = format!("val-{i:02}");
+            assert_eq!(
+                reopened.get_cf(CF, k.as_bytes()).expect("get").as_deref(),
+                Some(v.as_bytes()),
+                "lost key {k} after failed L0->L1 compaction"
+            );
+        }
+    }
+}
+
+#[test]
+fn round2_7_explicit_wal_sync_covers_rotated_still_live_wal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Db::open_rw(dir.path(), &[CF]).expect("open");
+    let default_cf = db.cf_id("default").expect("default cf");
+    let corestore_cf = db.cf_id(CF).expect("corestore cf");
+
+    // Write A to `default` and B to `corestore` into the same WAL without calling flush_wal.
+    let mut batch = WriteBatch::default();
+    batch.put_cf(default_cf, b"fam_a/key", b"val-a");
+    batch.put_cf(corestore_cf, b"fam_b/key", b"val-b");
+    db.write_batch(&batch, false).expect("write both CFs");
+
+    let wals_before_flush = list_ext(dir.path(), "log");
+    assert_eq!(wals_before_flush.len(), 1);
+    let prior_wal_name = wals_before_flush[0].clone();
+
+    // Flushing only `corestore` rotates to a new WAL while keeping `prior_wal_name` live for `default`.
+    db.flush_cf(CF).expect("flush corestore");
+    let wals_after_flush = list_ext(dir.path(), "log");
+    assert!(
+        wals_after_flush.contains(&prior_wal_name),
+        "prior WAL must stay live for unflushed default CF"
+    );
+    assert!(wals_after_flush.len() >= 2);
+
+    // Explicit flush_wal(true) must sync the prior still-live WAL as well as the active WAL.
+    let synced_wals: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let synced = Rc::clone(&synced_wals);
+        let _guard = install_hook(move |ev| {
+            if ev.op == IoOp::SyncData && ev.target == IoTarget::Wal {
+                if let Some(name) = ev.path.file_name().and_then(|n| n.to_str()) {
+                    synced.borrow_mut().push(name.to_string());
+                }
+            }
+            FaultAction::Continue
+        });
+        db.flush_wal(true).expect("flush_wal(true)");
+    }
+    assert!(
+        synced_wals.borrow().contains(&prior_wal_name),
+        "flush_wal(true) must sync prior live WAL {prior_wal_name}; synced: {:?}",
+        synced_wals.borrow()
+    );
+
+    // Also verify a sync error on a still-live prior WAL fails flush_wal(true) and poisons writes.
+    let mut b2 = WriteBatch::default();
+    b2.put_cf(default_cf, b"fam_a/key2", b"val-a2");
+    b2.put_cf(corestore_cf, b"fam_b/key2", b"val-b2");
+    db.write_batch(&b2, false).expect("write second batch");
+    let prior_wal2 = list_ext(dir.path(), "log").last().expect("wal2").clone();
+    db.flush_cf(CF).expect("flush corestore 2");
+
+    let fail_res = {
+        let target_name = prior_wal2.clone();
+        let _guard = install_hook(move |ev| {
+            if ev.op == IoOp::SyncData
+                && ev.target == IoTarget::Wal
+                && ev.path.file_name().and_then(|n| n.to_str()) == Some(target_name.as_str())
+            {
+                return FaultAction::Fail(ErrorKind::Other);
+            }
+            FaultAction::Continue
+        });
+        db.flush_wal(true)
+    };
+    assert!(
+        fail_res.is_err(),
+        "flush_wal(true) must fail when syncing a prior still-live WAL fails"
+    );
+    let mut b3 = WriteBatch::default();
+    b3.put_cf(default_cf, b"fam_a/poisoned", b"nope");
+    assert!(
+        db.write_batch(&b3, false).is_err(),
+        "failed prior-WAL sync must poison subsequent writes until reopen"
+    );
+}

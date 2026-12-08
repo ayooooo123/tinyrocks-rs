@@ -1,6 +1,6 @@
 //! Unified RocksDB 10.x-compatible database engine: read, write, WAL, flush, BlobDB, and compaction.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
 use std::ops::Bound;
@@ -129,6 +129,7 @@ pub struct Db {
     active_wal_number: u64,
     active_wal_dir_synced: bool,
     live_wals: Vec<u64>,
+    unsynced_live_wals: BTreeSet<u64>,
     wal_writer: Option<LogWriter<BufWriter<HookedFile>>>,
     write_poisoned: Option<String>,
     cfs: BTreeMap<String, ColumnFamilyEngine>,
@@ -188,6 +189,7 @@ impl Db {
             active_wal_number: 0,
             active_wal_dir_synced: true,
             live_wals: Vec::new(),
+            unsynced_live_wals: BTreeSet::new(),
             wal_writer: None,
             write_poisoned: None,
             cfs,
@@ -269,16 +271,20 @@ impl Db {
         let manifest_name = std::fs::read_to_string(&current_path)?.trim().to_string();
         let mut version = VersionState::load(dir)?;
 
-        // Repair a crash-truncated MANIFEST tail before appending any new VersionEdits.
-        if !read_only && version.manifest_valid_len < version.manifest_file_len {
+        // On writable open, repair any physically truncated MANIFEST tail and durably
+        // establish the selected MANIFEST state before appending new edits or retiring
+        // obsolete WAL/SST/blob files.
+        if !read_only {
             let mf_path = dir.join(&manifest_name);
             let mf = OpenOptions::new().write(true).open(&mf_path)?;
-            fs_ops::set_len(
-                &mf,
-                &mf_path,
-                IoTarget::Manifest,
-                version.manifest_valid_len as u64,
-            )?;
+            if version.manifest_valid_len < version.manifest_file_len {
+                fs_ops::set_len(
+                    &mf,
+                    &mf_path,
+                    IoTarget::Manifest,
+                    version.manifest_valid_len as u64,
+                )?;
+            }
             fs_ops::sync_data(&mf, &mf_path, IoTarget::Manifest)?;
             manifest_writer::sync_dir(dir)?;
         }
@@ -322,6 +328,7 @@ impl Db {
         wal_files.sort_by_key(|(num, _)| *num);
 
         let newest_wal_num = wal_files.last().map(|(num, _)| *num);
+        let mut torn_newest_wal: Option<(PathBuf, usize)> = None;
         let mut last_sequence = version.last_sequence;
         let mut next_file_number = version.next_file_number;
         let mut cfs = BTreeMap::new();
@@ -335,13 +342,16 @@ impl Db {
                     let bytes = std::fs::read(wal_path)?;
                     // Only the newest WAL can have a physically truncated tail from an active write.
                     let allow_tail = Some(*wal_num) == newest_wal_num;
-                    wal::replay_wal_file_with_tail_tolerance(
+                    let valid_len = wal::replay_wal_file_with_valid_len(
                         &bytes,
                         cf_state.id,
                         &mut memtable,
                         &mut last_sequence,
                         allow_tail,
                     )?;
+                    if allow_tail && valid_len < bytes.len() {
+                        torn_newest_wal = Some((wal_path.clone(), valid_len));
+                    }
                 }
                 if *wal_num >= next_file_number {
                     next_file_number = *wal_num + 1;
@@ -393,11 +403,17 @@ impl Db {
             cfs.insert(cf_state.name.clone(), engine);
         }
 
-        // Open a fresh WAL file for new writes when read-write, and clean up orphaned files
-        // left behind by an earlier crash before MANIFEST commit.
-        let (active_wal_number, live_wals, wal_writer) = if read_only {
-            (0, Vec::new(), None)
+        // Open a fresh WAL file for new writes when read-write, repair any torn tail on the
+        // previous newest WAL before it becomes an older WAL, and clean up orphaned files.
+        let (active_wal_number, live_wals, unsynced_live_wals, wal_writer) = if read_only {
+            (0, Vec::new(), BTreeSet::new(), None)
         } else {
+            if let Some((ref wal_path, valid_len)) = torn_newest_wal {
+                let wf = OpenOptions::new().write(true).open(wal_path)?;
+                fs_ops::set_len(&wf, wal_path, IoTarget::Wal, valid_len as u64)?;
+                fs_ops::sync_data(&wf, wal_path, IoTarget::Wal)?;
+                manifest_writer::sync_dir(dir)?;
+            }
             let wal_num = next_file_number;
             next_file_number += 1;
             let wal_path = dir.join(format!("{wal_num:06}.log"));
@@ -418,10 +434,12 @@ impl Db {
                 .map(|(num, _)| *num)
                 .filter(|&num| num >= min_cf_log)
                 .collect();
+            let unsynced: BTreeSet<u64> = live.iter().copied().collect();
             live.push(wal_num);
             (
                 wal_num,
                 live,
+                unsynced,
                 Some(LogWriter::new(
                     BufWriter::with_capacity(WAL_BUF_BYTES, wal_file),
                     0,
@@ -440,6 +458,7 @@ impl Db {
             active_wal_number,
             active_wal_dir_synced: true,
             live_wals,
+            unsynced_live_wals,
             wal_writer,
             write_poisoned: None,
             cfs,
@@ -524,6 +543,7 @@ impl Db {
                 self.poison_writes(&err);
                 return Err(err);
             }
+            self.unsynced_live_wals.insert(self.active_wal_number);
         }
 
         let mut seq = first_seq;
@@ -601,6 +621,22 @@ impl Db {
             if let Err(err) = w.get_ref().get_ref().sync_data().map_err(Error::from) {
                 self.poison_writes(&err);
                 return Err(err);
+            }
+            self.unsynced_live_wals.remove(&self.active_wal_number);
+            // Sync any still-live prior WAL files retained for other column families.
+            let prior_wals: Vec<u64> = self.unsynced_live_wals.iter().copied().collect();
+            for wal_num in prior_wals {
+                let wal_path = self.dir.join(format!("{wal_num:06}.log"));
+                let sync_res = OpenOptions::new()
+                    .write(true)
+                    .open(&wal_path)
+                    .and_then(|f| fs_ops::sync_data(&f, &wal_path, IoTarget::Wal))
+                    .map_err(Error::from);
+                if let Err(err) = sync_res {
+                    self.poison_writes(&err);
+                    return Err(err);
+                }
+                self.unsynced_live_wals.remove(&wal_num);
             }
             if !self.active_wal_dir_synced {
                 if let Err(err) = manifest_writer::sync_dir(&self.dir) {
@@ -794,6 +830,14 @@ impl Db {
         );
         self.run_or_poison(manifest_res)?;
 
+        // Flush any buffered bytes in the outgoing WAL before replacing the writer.
+        if let Some(w) = self.wal_writer.as_mut()
+            && let Err(err) = w.flush()
+        {
+            self.poison_writes(&err);
+            return Err(err);
+        }
+
         // Install the replacement WAL and update in-memory state only after MANIFEST commit.
         self.wal_writer = Some(LogWriter::new(
             BufWriter::with_capacity(WAL_BUF_BYTES, new_wal_file),
@@ -841,9 +885,11 @@ impl Db {
         // Remove all obsolete WAL files no CF still depends on without scanning the directory.
         let min_cf_log = self.cfs.values().map(|c| c.log_number).min().unwrap_or(0);
         let dir = &self.dir;
+        let unsynced = &mut self.unsynced_live_wals;
         self.live_wals.retain(|&num| {
             if num < min_cf_log && num != new_wal_num {
                 let _ = fs_ops::remove_file(&dir.join(format!("{num:06}.log")), IoTarget::Wal);
+                unsynced.remove(&num);
                 false
             } else {
                 true
@@ -1777,23 +1823,23 @@ fn cleanup_orphan_files(
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
         if s == "CURRENT.tmp" {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = fs_ops::remove_file(&entry.path(), IoTarget::CurrentTmp);
         } else if let Some(stem) = s.strip_suffix(".sst")
             && let Ok(num) = stem.parse::<u64>()
             && !live_ssts.contains(&num)
         {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = fs_ops::remove_file(&entry.path(), IoTarget::Sst);
         } else if let Some(stem) = s.strip_suffix(".blob")
             && let Ok(num) = stem.parse::<u64>()
             && !live_blobs.contains(&num)
         {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = fs_ops::remove_file(&entry.path(), IoTarget::Blob);
         } else if let Some(stem) = s.strip_suffix(".log")
             && let Ok(num) = stem.parse::<u64>()
             && num < min_cf_log
             && num != active_wal_number
         {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = fs_ops::remove_file(&entry.path(), IoTarget::Wal);
         }
     }
 }

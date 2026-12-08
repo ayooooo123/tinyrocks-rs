@@ -142,13 +142,16 @@ fn put_custom_varint(dst: &mut Vec<u8>, tag: u32, val: u64) {
 
 /// Syncs directory entries for `dir` so newly created/renamed SST, blob, WAL, and
 /// `CURRENT` entries survive power loss. Surfaces open and sync errors (ignoring only
-/// `EINVAL` on filesystems that do not support directory `fsync`).
+/// unsupported directory-fsync errnos such as `EINVAL`, `ENOTTY`, and `ENOTSUP`;
+/// non-Unix targets do not sync directory handles).
 pub fn sync_dir(dir: &Path) -> Result<()> {
     fs_ops::sync_dir(dir)?;
     Ok(())
 }
 
 /// Appends one or more `VersionEditBuilder` records to the active `MANIFEST-*` and syncs it.
+///
+/// See [`append_edits_with_sync`] for rollback semantics on error.
 pub fn append_edits(
     db_dir: &Path,
     manifest_name: &str,
@@ -160,9 +163,10 @@ pub fn append_edits(
 /// Same as [`append_edits`], with caller-controlled fsync (`sync = false` writes
 /// through the OS page cache without `F_FULLFSYNC` on routine cache flushes).
 ///
-/// Encodes all edits in memory before writing; on any write or sync failure, rolls back
-/// the manifest to its pre-append length and syncs it so a torn record is never left
-/// ahead of future appends.
+/// On any write or sync failure, attempts a best-effort truncation back to `initial_len`
+/// and returns the original error. Because rollback itself can fail on a damaged or full
+/// disk, callers must stop appending to this manifest file after any error (fail closed
+/// until reopen or switch to a fresh manifest).
 pub fn append_edits_with_sync(
     db_dir: &Path,
     manifest_name: &str,
@@ -172,7 +176,17 @@ pub fn append_edits_with_sync(
     let path = db_dir.join(manifest_name);
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
     let initial_len = file.metadata()?.len();
+    write_edits_to_file(db_dir, &path, file, initial_len, edits, sync)
+}
 
+fn write_edits_to_file(
+    db_dir: &Path,
+    path: &Path,
+    file: File,
+    initial_len: u64,
+    edits: &[VersionEditBuilder],
+    sync: bool,
+) -> Result<()> {
     let mut encoded = Vec::new();
     {
         let mut lw = LogWriter::new(&mut encoded, initial_len as usize);
@@ -182,7 +196,7 @@ pub fn append_edits_with_sync(
         lw.flush()?;
     }
 
-    let mut hooked = HookedFile::new(file, &path, IoTarget::Manifest);
+    let mut hooked = HookedFile::new(file, path, IoTarget::Manifest);
     let write_res: Result<()> = (|| {
         hooked.write_all(&encoded)?;
         hooked.flush()?;
@@ -234,7 +248,15 @@ pub fn create_new_manifest(db_dir: &Path, cf_names: &[&str]) -> Result<String> {
         });
     }
 
-    append_edits(db_dir, &manifest_name, &edits)?;
+    // Write the initial unpublished MANIFEST from byte 0 (truncating any torn bytes left
+    // behind by a previously failed initialization before CURRENT existed).
+    let manifest_path = db_dir.join(&manifest_name);
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&manifest_path)?;
+    write_edits_to_file(db_dir, &manifest_path, file, 0, &edits, true)?;
 
     // Atomically write CURRENT -> "MANIFEST-000001\n".
     let tmp = db_dir.join("CURRENT.tmp");

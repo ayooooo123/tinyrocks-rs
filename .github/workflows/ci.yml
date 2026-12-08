@@ -17,6 +17,12 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
+      - name: Verify fault-injection is not enabled in default/normal builds
+        run: |
+          if cargo tree --edges normal -f "{p} [{f}]" | grep -F "fault-injection"; then
+            echo "ERROR: fault-injection feature must not be enabled in normal builds"
+            exit 1
+          fi
       - run: cargo clippy --lib -- -D warnings
       - run: cargo clippy --features fault-injection --test durability_boundaries -- -D warnings
       - run: cargo test --lib
