@@ -134,18 +134,18 @@ impl FragmentedRangeTombstones {
         }
     }
 
-    /// Returns whether any tombstone span overlaps the inclusive key bounds `[lo, hi]`
-    /// (including touching `end == lo` when `include_touching_end` is true).
-    pub fn overlaps_bounds(&self, lo: &[u8], hi: &[u8], include_touching_end: bool) -> bool {
-        let pos = if include_touching_end {
-            self.spans.partition_point(|t| t.end.as_slice() < lo)
-        } else {
-            self.spans.partition_point(|t| t.end.as_slice() <= lo)
-        };
+    /// Returns whether any half-open tombstone span `[start, end)` overlaps `[lo, hi]`
+    /// (or `[lo, hi)` when `hi_exclusive` is true, e.g. a `RangeDeletion` sentinel upper bound).
+    pub fn overlaps_range(&self, lo: &[u8], hi: &[u8], hi_exclusive: bool) -> bool {
+        let pos = self.spans.partition_point(|t| t.end.as_slice() <= lo);
         let Some(span) = self.spans.get(pos) else {
             return false;
         };
-        span.start.as_slice() <= hi
+        if hi_exclusive {
+            span.start.as_slice() < hi
+        } else {
+            span.start.as_slice() <= hi
+        }
     }
 
     /// Clips all overlapping spans to `[lower, upper)` (`None` = unbounded).

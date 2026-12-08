@@ -142,14 +142,43 @@ impl ColumnFamilyEngine {
     }
 }
 
+fn is_range_del_sentinel(k: &InternalKey) -> bool {
+    k.seqno == crate::keys::MAX_SEQUENCE_NUMBER && k.value_type == ValueType::RangeDeletion
+}
+
+fn sst_contains_user_key(meta: &SstFileMeta, key: &[u8]) -> bool {
+    if key < meta.smallest.user_key.as_slice() {
+        return false;
+    }
+    if is_range_del_sentinel(&meta.largest) {
+        key < meta.largest.user_key.as_slice()
+    } else {
+        key <= meta.largest.user_key.as_slice()
+    }
+}
+
+fn sst_bounds_overlap(a: &SstFileMeta, b: &SstFileMeta) -> bool {
+    let a_before_b_end = if is_range_del_sentinel(&b.largest) {
+        a.smallest.user_key < b.largest.user_key
+    } else {
+        a.smallest.user_key <= b.largest.user_key
+    };
+    let b_before_a_end = if is_range_del_sentinel(&a.largest) {
+        b.smallest.user_key < a.largest.user_key
+    } else {
+        b.smallest.user_key <= a.largest.user_key
+    };
+    a_before_b_end && b_before_a_end
+}
+
 fn level_has_overlap(lvl: &[Arc<OpenedSst>]) -> bool {
     lvl.windows(2)
-        .any(|w| w[0].meta.largest.user_key > w[1].meta.smallest.user_key)
+        .any(|w| sst_bounds_overlap(&w[0].meta, &w[1].meta))
 }
 
 fn level_is_strictly_disjoint(lvl: &[Arc<OpenedSst>]) -> bool {
     lvl.windows(2)
-        .all(|w| w[0].meta.largest.user_key < w[1].meta.smallest.user_key)
+        .all(|w| !sst_bounds_overlap(&w[0].meta, &w[1].meta))
 }
 
 struct DbState {
@@ -1230,7 +1259,12 @@ impl Db {
         if self.is_compaction_cancelled() {
             return Ok(());
         }
-        self.compact_l0_to_l1_locked(cf_name)
+        // Inline L0->L1 compaction runs after the write/flush is already durably committed;
+        // cooperative cancellation must not fail the already-committed write or flush.
+        match self.compact_l0_to_l1_locked(cf_name) {
+            Err(ref err) if is_cancelled_err(err) => Ok(()),
+            res => res,
+        }
     }
 
     /// Merges all L0 SSTs with overlapping L1 SSTs into size-bounded, non-overlapping
@@ -1290,10 +1324,7 @@ impl Db {
                 let key = ik.user_key.as_slice();
                 if l1_has_overlap {
                     for (idx, sst) in l1_snap.iter().enumerate() {
-                        if !selected_l1[idx]
-                            && key >= sst.meta.smallest.user_key.as_slice()
-                            && key <= sst.meta.largest.user_key.as_slice()
-                        {
+                        if !selected_l1[idx] && sst_contains_user_key(&sst.meta, key) {
                             selected_l1[idx] = true;
                         }
                     }
@@ -1304,20 +1335,23 @@ impl Db {
                         if key < sst.meta.smallest.user_key.as_slice() {
                             break;
                         }
-                        selected_l1[pos] = true;
+                        if sst_contains_user_key(&sst.meta, key) {
+                            selected_l1[pos] = true;
+                        }
                         pos += 1;
                     }
                 }
                 last_ukey = Some(ik.user_key);
             }
 
-            // Mark L1 SSTs overlapping any L0 range tombstone (including touching boundary).
+            // Mark L1 SSTs overlapping any L0 range tombstone, treating RangeDeletion sentinel
+            // `largest` bounds as exclusive so adjacent split shards do not chain-select.
             for (idx, sst) in l1_snap.iter().enumerate() {
                 if !selected_l1[idx]
-                    && l0_rdels.overlaps_bounds(
+                    && l0_rdels.overlaps_range(
                         sst.meta.smallest.user_key.as_slice(),
                         sst.meta.largest.user_key.as_slice(),
-                        true,
+                        is_range_del_sentinel(&sst.meta.largest),
                     )
                 {
                     selected_l1[idx] = true;
@@ -1344,14 +1378,14 @@ impl Db {
                     if selected_l1[j] {
                         continue;
                     }
-                    let c_lo = cand.meta.smallest.user_key.as_slice();
-                    let c_hi = cand.meta.largest.user_key.as_slice();
-                    let rdel_hit = frag_frontier.overlaps_bounds(c_lo, c_hi, true);
-                    let bound_hit = frontier.iter().any(|&f_idx| {
-                        let f = &l1_snap[f_idx];
-                        c_lo <= f.meta.largest.user_key.as_slice()
-                            && c_hi >= f.meta.smallest.user_key.as_slice()
-                    });
+                    let rdel_hit = frag_frontier.overlaps_range(
+                        cand.meta.smallest.user_key.as_slice(),
+                        cand.meta.largest.user_key.as_slice(),
+                        is_range_del_sentinel(&cand.meta.largest),
+                    );
+                    let bound_hit = frontier
+                        .iter()
+                        .any(|&f_idx| sst_bounds_overlap(&cand.meta, &l1_snap[f_idx].meta));
                     if rdel_hit || bound_hit {
                         selected_l1[j] = true;
                         next_frontier.push(j);
@@ -3142,6 +3176,107 @@ mod tests {
         assert_eq!(
             db.get_cf("corestore", b"b").unwrap().as_deref(),
             Some(b"2".as_slice())
+        );
+    }
+
+    #[test]
+    fn sentinel_boundary_shards_do_not_chain_select_during_l0_to_l1_compaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open_rw(dir.path(), &["corestore"]).expect("open");
+        db.set_target_sst_size(4 * 1024);
+        db.set_sync_on_flush(false);
+        let cf_id = db.cf_id("corestore").expect("cf_id");
+
+        // Place one SST in L6 so L0->L1 compaction is non-bottommost and retains clipped
+        // range tombstones on shard boundaries.
+        {
+            let mut seed = WriteBatch::default();
+            seed.put_cf(cf_id, b"k0000", b"l6-old");
+            db.write_batch(&seed, false).expect("seed");
+            db.flush_cf("corestore").expect("seed flush");
+            let mut state = db.state.write().unwrap();
+            let cf = state.cfs.get_mut("corestore").unwrap();
+            let l0_sst = cf.levels[0].pop().expect("seed l0");
+            while cf.levels.len() <= 6 {
+                cf.levels.push(Vec::new());
+            }
+            let mut meta = l0_sst.meta.clone();
+            meta.level = 6;
+            cf.levels[6].push(Arc::new(OpenedSst {
+                meta,
+                reader: Arc::clone(&l0_sst.reader),
+            }));
+            cf.rebuild_sst_range_dels();
+        }
+
+        // Write a wide range tombstone spanning multiple L1 shards plus enough keys after it
+        // to split into >= 4 L1 shards sharing RangeDeletion sentinel boundaries.
+        let payload = vec![0x22u8; 512];
+        for flush in 0..L0_COMPACTION_TRIGGER {
+            let mut b = WriteBatch::default();
+            if flush == 0 {
+                b.delete_range_cf(cf_id, b"k0000", b"k9999");
+            }
+            for j in 0..8 {
+                let idx = flush * 8 + j;
+                b.put_cf(cf_id, format!("k{idx:04}").as_bytes(), &payload);
+            }
+            db.write_batch(&b, false).expect("write");
+            db.flush_cf("corestore").expect("flush");
+        }
+        assert_eq!(db.l0_file_count("corestore").unwrap(), 0);
+
+        let before_l1: Vec<(u64, bool)> = {
+            let state = db.state.read().unwrap();
+            let cf = state.cf("corestore").unwrap();
+            assert!(!cf.l1_has_overlap, "split L1 must be non-overlapping");
+            cf.levels[1]
+                .iter()
+                .map(|s| (s.meta.number, is_range_del_sentinel(&s.meta.largest)))
+                .collect()
+        };
+        assert!(
+            before_l1.len() >= 4,
+            "expected >= 4 L1 shards, got {}",
+            before_l1.len()
+        );
+        assert!(
+            before_l1[..before_l1.len() - 1]
+                .iter()
+                .all(|(_, is_sent)| *is_sent),
+            "expected adjacent shards to split on RangeDeletion sentinel boundaries: {before_l1:?}"
+        );
+
+        // Trigger a second L0->L1 compaction touching ONLY the first key (`k0000`) in shard 0.
+        for round in 0..L0_COMPACTION_TRIGGER {
+            let mut b = WriteBatch::default();
+            b.put_cf(cf_id, b"k0000", format!("updated-{round}").as_bytes());
+            db.write_batch(&b, false).expect("update k0000");
+            db.flush_cf("corestore").expect("flush k0000");
+        }
+        assert_eq!(db.l0_file_count("corestore").unwrap(), 0);
+
+        let after_l1_nums: HashSet<u64> = {
+            let state = db.state.read().unwrap();
+            let cf = state.cf("corestore").unwrap();
+            cf.levels[1].iter().map(|s| s.meta.number).collect()
+        };
+        let preserved_tail = before_l1[1..]
+            .iter()
+            .filter(|(num, _)| after_l1_nums.contains(num))
+            .count();
+        assert_eq!(
+            preserved_tail,
+            before_l1.len() - 1,
+            "all downstream sentinel-split L1 shards must remain untouched (no chain-selection); before={before_l1:?} after={after_l1_nums:?}"
+        );
+        assert_eq!(
+            db.get_cf("corestore", b"k0000").unwrap().as_deref(),
+            Some(format!("updated-{}", L0_COMPACTION_TRIGGER - 1).as_bytes())
+        );
+        assert_eq!(
+            db.get_cf("corestore", b"k0063").unwrap().as_deref(),
+            Some(payload.as_slice())
         );
     }
 }
