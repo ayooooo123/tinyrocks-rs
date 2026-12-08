@@ -1589,9 +1589,9 @@ fn round2_7_wal_rotation_syncs_old_wal_and_explicit_wal_sync_covers_prior_live_w
         // Track durable synced length of `old_wal_name` and capture a power-cut crash image at
         // the very first I/O hook where the new WAL file exists on disk (BEFORE updating
         // durable_len for the current event, since hooks fire before the syscall executes).
+        type CrashImage = BTreeMap<String, Vec<u8>>;
         let durable_old_wal_len = Rc::new(RefCell::new(synced_prefix_len));
-        let crash_image: Rc<RefCell<Option<BTreeMap<String, Vec<u8>>>>> =
-            Rc::new(RefCell::new(None));
+        let crash_image: Rc<RefCell<Option<CrashImage>>> = Rc::new(RefCell::new(None));
         {
             let durable_len = Rc::clone(&durable_old_wal_len);
             let snap = Rc::clone(&crash_image);
