@@ -504,6 +504,10 @@ impl Db {
 
         // Create any missing requested column families in MANIFEST.
         if !read_only {
+            let max_existing = version.column_families.keys().copied().max().unwrap_or(0);
+            if version.max_column_family < max_existing {
+                version.max_column_family = max_existing;
+            }
             let mut missing = Vec::new();
             for &name in requested_cfs {
                 if !version.cf_by_name.contains_key(name) {

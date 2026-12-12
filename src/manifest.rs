@@ -200,11 +200,12 @@ impl VersionState {
             self.min_log_number_to_keep = v;
         }
         if let Some(v) = edit.max_column_family {
-            self.max_column_family = v;
+            self.max_column_family = self.max_column_family.max(v);
         }
 
         let cf_id = edit.column_family;
         if let Some(name) = edit.column_family_add {
+            self.max_column_family = self.max_column_family.max(cf_id);
             self.column_families
                 .insert(cf_id, ColumnFamilyState::new(cf_id, name.clone()));
             self.cf_by_name.insert(name, cf_id);
