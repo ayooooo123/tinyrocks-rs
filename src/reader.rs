@@ -75,6 +75,17 @@ struct OpenedSst {
     reader: Arc<SstReader>,
 }
 
+struct CompactionPlan {
+    cf_id: u32,
+    epoch: u64,
+    levels_snap: Vec<Vec<Arc<OpenedSst>>>,
+    deleted_ssts: Vec<(u32, u64)>,
+    deleted_set: HashSet<u64>,
+    unselected_l1_bounds: Vec<(Vec<u8>, Vec<u8>)>,
+    blob_files_snap: BTreeMap<u64, BlobFileMeta>,
+    sst_rdels: FragmentedRangeTombstones,
+}
+
 struct ColumnFamilyEngine {
     id: u32,
     log_number: u64,
@@ -169,6 +180,90 @@ fn sst_bounds_overlap(a: &SstFileMeta, b: &SstFileMeta) -> bool {
         b.smallest.user_key <= a.largest.user_key
     };
     a_before_b_end && b_before_a_end
+}
+
+fn sst_overlaps_key_range(meta: &SstFileMeta, start: Option<&[u8]>, end: Option<&[u8]>) -> bool {
+    if let Some(s) = start {
+        let after_or_at_start = if is_range_del_sentinel(&meta.largest) {
+            meta.largest.user_key.as_slice() > s
+        } else {
+            meta.largest.user_key.as_slice() >= s
+        };
+        if !after_or_at_start {
+            return false;
+        }
+    }
+    if let Some(e) = end
+        && meta.smallest.user_key.as_slice() > e
+    {
+        return false;
+    }
+    true
+}
+
+fn rdels_overlap_key_range(
+    rdels: &FragmentedRangeTombstones,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+) -> bool {
+    if rdels.is_empty() {
+        return false;
+    }
+    match (start, end) {
+        (Some(s), Some(e)) => s <= e && rdels.overlaps_range(s, e, false),
+        (None, Some(e)) => rdels.spans()[0].start.as_slice() <= e,
+        (Some(s), None) => rdels.spans().last().is_some_and(|t| t.end.as_slice() > s),
+        (None, None) => true,
+    }
+}
+
+fn raw_rdel_overlaps_key_range(
+    rt: &RangeTombstone,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+) -> bool {
+    if rt.start >= rt.end {
+        return false;
+    }
+    if let Some(s) = start
+        && rt.end.as_slice() <= s
+    {
+        return false;
+    }
+    if let Some(e) = end
+        && rt.start.as_slice() > e
+    {
+        return false;
+    }
+    true
+}
+
+fn memtable_overlaps_key_range(
+    cf: &ColumnFamilyEngine,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+) -> bool {
+    if rdels_overlap_key_range(&cf.memtable_range_dels, start, end) {
+        return true;
+    }
+    let first = match start {
+        Some(s) => cf
+            .memtable
+            .entries
+            .range(
+                InternalKey::new(
+                    s.to_vec(),
+                    crate::keys::MAX_SEQUENCE_NUMBER,
+                    ValueType::Unknown,
+                )..,
+            )
+            .next(),
+        None => cf.memtable.entries.iter().next(),
+    };
+    match first {
+        Some((ik, _)) => end.is_none_or(|e| ik.user_key.as_slice() <= e),
+        None => false,
+    }
 }
 
 fn level_has_overlap(lvl: &[Arc<OpenedSst>]) -> bool {
@@ -1026,6 +1121,28 @@ impl Db {
         Ok(())
     }
 
+    fn flush_cf_if_overlaps_without_l0_compact(
+        &self,
+        cf_name: &str,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> Result<()> {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let overlaps = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            state.check_writable(self.read_only)?;
+            if self.memory {
+                return Ok(());
+            }
+            let cf = state.cf(cf_name)?;
+            memtable_overlaps_key_range(cf, start, end)
+        };
+        if overlaps {
+            let _ = self.flush_cf_with_write_lock(cf_name)?;
+        }
+        Ok(())
+    }
+
     /// Flushes `cf_name` while the caller holds `self.write_lock`. Releases `self.state` while
     /// writing SST/blob outputs so concurrent readers are not blocked on disk I/O.
     /// Returns `true` if L0 reached `L0_COMPACTION_TRIGGER`.
@@ -1608,6 +1725,45 @@ impl Db {
         Ok(())
     }
 
+    fn compact_memory_cf_locked(&self, cf_name: &str) -> Result<()> {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.check_writable(self.read_only)?;
+        let cf = state
+            .cfs
+            .get_mut(cf_name)
+            .ok_or_else(|| Error::NotFound(format!("column family {cf_name:?} not found")))?;
+        let mut latest: BTreeMap<Vec<u8>, (u64, MemValue)> = BTreeMap::new();
+        for (ik, mv) in std::mem::take(&mut cf.memtable.entries) {
+            match latest.get_mut(&ik.user_key) {
+                Some(e) if e.0 >= ik.seqno => {}
+                Some(e) => *e = (ik.seqno, mv),
+                None => {
+                    latest.insert(ik.user_key, (ik.seqno, mv));
+                }
+            }
+        }
+        let rdels =
+            FragmentedRangeTombstones::from_tombstones(std::mem::take(&mut cf.memtable.range_dels));
+        let mut cursor = rdels.cursor();
+        let mut new_bytes = 0usize;
+        for (ukey, (seq, mv)) in latest {
+            if cursor.max_covering_seqno(&ukey).is_some_and(|t| t >= seq) {
+                continue;
+            }
+            if let MemValue::Value(v) = mv {
+                new_bytes += ukey.len() + 8 + v.len();
+                cf.memtable.entries.insert(
+                    InternalKey::new(ukey, seq, ValueType::Value),
+                    MemValue::Value(v),
+                );
+            }
+        }
+        cf.memtable_bytes = new_bytes;
+        cf.rebuild_all_range_dels();
+        Ok(())
+    }
+
     /// Full compaction of `cf_name` into clean bottommost L1 SSTs, dropping tombstones and
     /// accounting BlobDB garbage. When `relocate_blobs` is true (or garbage >= 25% of live
     /// blob bytes, or any individual blob file >= 50% garbage), rewrites surviving blobs into
@@ -1619,43 +1775,7 @@ impl Db {
         let _compact_guard = self.compact_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         if self.memory {
-            let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            state.check_writable(self.read_only)?;
-            let cf = state
-                .cfs
-                .get_mut(cf_name)
-                .ok_or_else(|| Error::NotFound(format!("column family {cf_name:?} not found")))?;
-            let mut latest: BTreeMap<Vec<u8>, (u64, MemValue)> = BTreeMap::new();
-            for (ik, mv) in std::mem::take(&mut cf.memtable.entries) {
-                match latest.get_mut(&ik.user_key) {
-                    Some(e) if e.0 >= ik.seqno => {}
-                    Some(e) => *e = (ik.seqno, mv),
-                    None => {
-                        latest.insert(ik.user_key, (ik.seqno, mv));
-                    }
-                }
-            }
-            let rdels = FragmentedRangeTombstones::from_tombstones(std::mem::take(
-                &mut cf.memtable.range_dels,
-            ));
-            let mut cursor = rdels.cursor();
-            let mut new_bytes = 0usize;
-            for (ukey, (seq, mv)) in latest {
-                if cursor.max_covering_seqno(&ukey).is_some_and(|t| t >= seq) {
-                    continue;
-                }
-                if let MemValue::Value(v) = mv {
-                    new_bytes += ukey.len() + 8 + v.len();
-                    cf.memtable.entries.insert(
-                        InternalKey::new(ukey, seq, ValueType::Value),
-                        MemValue::Value(v),
-                    );
-                }
-            }
-            cf.memtable_bytes = new_bytes;
-            cf.rebuild_all_range_dels();
-            return Ok(());
+            return self.compact_memory_cf_locked(cf_name);
         }
 
         if self.is_compaction_cancelled() {
@@ -1665,7 +1785,7 @@ impl Db {
         self.flush_cf_without_l0_compact(cf_name)?;
 
         // 1. Brief read-lock snapshot of all SSTs, blob metadata, and normalized range tombstones.
-        let (cf_id, epoch, levels_snap, deleted_ssts, deleted_set, blob_files_snap, sst_rdels) = {
+        let plan = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             state.check_writable(self.read_only)?;
             let cf = state.cf(cf_name)?;
@@ -1707,16 +1827,202 @@ impl Db {
                 return Ok(());
             }
 
-            (
-                cf.id,
-                cf.next_epoch,
-                cf.levels.clone(),
+            CompactionPlan {
+                cf_id: cf.id,
+                epoch: cf.next_epoch,
+                levels_snap: cf.levels.clone(),
                 deleted_ssts,
                 deleted_set,
-                cf.blob_files.clone(),
-                cf.sst_range_dels.clone(),
-            )
+                unselected_l1_bounds: Vec::new(),
+                blob_files_snap: cf.blob_files.clone(),
+                sst_rdels: cf.sst_range_dels.clone(),
+            }
         };
+
+        self.execute_compaction_plan_locked(cf_name, plan, relocate_blobs)
+    }
+
+    /// Targeted range compaction of `cf_name` over inclusive key bounds `[start, end]`.
+    ///
+    /// When both `start` and `end` are `None`, delegates directly to [`Db::compact_cf`].
+    /// Otherwise selects only SSTs overlapping `[start, end]` (plus any transitively overlapping
+    /// SSTs/tombstones across levels so non-selected SSTs stay strictly disjoint), reclaims dead
+    /// keys and blobs within the compacted range, and leaves unrelated SSTs and `.blob` files
+    /// completely untouched.
+    pub fn compact_range_cf(
+        &self,
+        cf_name: &str,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        relocate_blobs: bool,
+    ) -> Result<()> {
+        if start.is_none() && end.is_none() {
+            return self.compact_cf(cf_name, relocate_blobs);
+        }
+        if let (Some(s), Some(e)) = (start, end)
+            && s > e
+        {
+            return Ok(());
+        }
+
+        let _compact_guard = self.compact_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        if self.memory {
+            return self.compact_memory_cf_locked(cf_name);
+        }
+
+        if self.is_compaction_cancelled() {
+            return Err(Self::compaction_cancelled_err());
+        }
+
+        self.flush_cf_if_overlaps_without_l0_compact(cf_name, start, end)?;
+
+        let plan = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            state.check_writable(self.read_only)?;
+            let cf = state.cf(cf_name)?;
+
+            let mut all_ssts: Vec<(usize, Arc<OpenedSst>)> = Vec::new();
+            for (lvl_idx, lvl) in cf.levels.iter().enumerate() {
+                for sst in lvl {
+                    all_ssts.push((lvl_idx, Arc::clone(sst)));
+                }
+            }
+            if all_ssts.is_empty() {
+                return Ok(());
+            }
+
+            let mut selected = vec![false; all_ssts.len()];
+            let mut frontier: Vec<usize> = Vec::new();
+            for (idx, (_, sst)) in all_ssts.iter().enumerate() {
+                let bounds_hit = sst_overlaps_key_range(&sst.meta, start, end);
+                let rdel_hit = !bounds_hit
+                    && sst
+                        .reader
+                        .range_dels
+                        .iter()
+                        .any(|rt| raw_rdel_overlaps_key_range(rt, start, end));
+                if bounds_hit || rdel_hit {
+                    selected[idx] = true;
+                    frontier.push(idx);
+                }
+            }
+            if frontier.is_empty() {
+                return Ok(());
+            }
+
+            // Fixpoint expansion across all levels guarantees every selected SST is strictly
+            // disjoint from every unselected SST (in both key bounds and range tombstones),
+            // making the selected subset bottommost for every key it touches.
+            while !frontier.is_empty() {
+                let mut frontier_rdels = Vec::new();
+                for &idx in &frontier {
+                    frontier_rdels.extend(all_ssts[idx].1.reader.range_dels.iter().cloned());
+                }
+                let frag_frontier = FragmentedRangeTombstones::from_tombstones(frontier_rdels);
+                let mut next_frontier = Vec::new();
+                for (j, (_, cand)) in all_ssts.iter().enumerate() {
+                    if selected[j] {
+                        continue;
+                    }
+                    let rdel_hit = frag_frontier.overlaps_range(
+                        cand.meta.smallest.user_key.as_slice(),
+                        cand.meta.largest.user_key.as_slice(),
+                        is_range_del_sentinel(&cand.meta.largest),
+                    );
+                    let bound_hit = frontier
+                        .iter()
+                        .any(|&f_idx| sst_bounds_overlap(&cand.meta, &all_ssts[f_idx].1.meta));
+                    if rdel_hit || bound_hit {
+                        selected[j] = true;
+                        next_frontier.push(j);
+                    }
+                }
+                frontier = next_frontier;
+            }
+
+            let mut selected_levels_snap: Vec<Vec<Arc<OpenedSst>>> =
+                vec![Vec::new(); cf.levels.len()];
+            let mut deleted_ssts: Vec<(u32, u64)> = Vec::new();
+            let mut deleted_set: HashSet<u64> = HashSet::new();
+            let mut unselected_l1_bounds: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let mut raw_selected_rdels: Vec<RangeTombstone> = Vec::new();
+
+            for (idx, (lvl_idx, sst)) in all_ssts.into_iter().enumerate() {
+                if selected[idx] {
+                    deleted_ssts.push((lvl_idx as u32, sst.meta.number));
+                    deleted_set.insert(sst.meta.number);
+                    raw_selected_rdels.extend(sst.reader.range_dels.iter().cloned());
+                    selected_levels_snap[lvl_idx].push(sst);
+                } else if lvl_idx == 1 {
+                    unselected_l1_bounds.push((
+                        sst.meta.smallest.user_key.clone(),
+                        sst.meta.largest.user_key.clone(),
+                    ));
+                }
+            }
+            unselected_l1_bounds.sort_by(|a, b| a.0.cmp(&b.0));
+            let selected_rdels = FragmentedRangeTombstones::from_tombstones(raw_selected_rdels);
+
+            if !relocate_blobs {
+                let selected_l0_empty = selected_levels_snap.first().is_none_or(Vec::is_empty);
+                let selected_non_empty_levels = selected_levels_snap
+                    .iter()
+                    .filter(|l| !l.is_empty())
+                    .count();
+                let selected_l1_has_overlap = selected_levels_snap
+                    .get(1)
+                    .is_some_and(|l1| level_has_overlap(l1));
+                let live_blob = cf.live_blob_file_size();
+                let garb_blob = cf.live_blob_file_garbage_size();
+                let has_heavy_garbage_file = cf.blob_files.values().any(|b| {
+                    b.garbage_blob_count > 0
+                        && b.garbage_blob_count < b.total_blob_count
+                        && b.garbage_blob_bytes.saturating_mul(2) >= b.total_blob_bytes
+                });
+                let needs_blob_gc =
+                    (garb_blob > 0 && garb_blob >= live_blob.div_ceil(4)) || has_heavy_garbage_file;
+                if selected_l0_empty
+                    && selected_non_empty_levels <= 1
+                    && !selected_l1_has_overlap
+                    && selected_rdels.is_empty()
+                    && !needs_blob_gc
+                {
+                    return Ok(());
+                }
+            }
+
+            CompactionPlan {
+                cf_id: cf.id,
+                epoch: cf.next_epoch,
+                levels_snap: selected_levels_snap,
+                deleted_ssts,
+                deleted_set,
+                unselected_l1_bounds,
+                blob_files_snap: cf.blob_files.clone(),
+                sst_rdels: selected_rdels,
+            }
+        };
+
+        self.execute_compaction_plan_locked(cf_name, plan, relocate_blobs)
+    }
+
+    fn execute_compaction_plan_locked(
+        &self,
+        cf_name: &str,
+        plan: CompactionPlan,
+        relocate_blobs: bool,
+    ) -> Result<()> {
+        let CompactionPlan {
+            cf_id,
+            epoch,
+            levels_snap,
+            deleted_ssts,
+            deleted_set,
+            unselected_l1_bounds,
+            blob_files_snap,
+            sst_rdels,
+        } = plan;
 
         // 2. Decide which blob files to relocate via a zero-value-retention streaming pass when
         //    `!relocate_blobs` and blob files exist.
@@ -1775,7 +2081,7 @@ impl Db {
             cf_name,
             epoch,
             &empty_rdels,
-            &[],
+            &unselected_l1_bounds,
         );
 
         let mut new_blob_writer: Option<BlobFileWriter> = None;
@@ -3278,5 +3584,205 @@ mod tests {
             db.get_cf("corestore", b"k0063").unwrap().as_deref(),
             Some(payload.as_slice())
         );
+    }
+
+    #[test]
+    fn compact_range_reclaims_target_range_without_touching_unrelated_sst_or_blob() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open_rw(dir.path(), &["corestore"]).expect("open");
+        db.set_sync_on_flush(false);
+        let cf_id = db.cf_id("corestore").expect("cf_id");
+
+        let payload_a = vec![0xabu8; 16 * 1024];
+        let payload_c = vec![0xcdu8; 16 * 1024];
+
+        // Flush range A ([a00..=a07]) into its own SST + blob file.
+        let mut ba = WriteBatch::default();
+        for i in 0u8..8 {
+            ba.put_cf(cf_id, format!("a{i:02}").as_bytes(), &payload_a);
+        }
+        db.write_batch(&ba, false).expect("write A");
+        db.flush_cf("corestore").expect("flush A");
+
+        let (sst_a_num, blob_a_num) = {
+            let state = db.state.read().unwrap();
+            let cf = state.cf("corestore").unwrap();
+            assert_eq!(cf.levels[0].len(), 1);
+            assert_eq!(cf.blob_files.len(), 1);
+            (
+                cf.levels[0][0].meta.number,
+                *cf.blob_files.keys().next().unwrap(),
+            )
+        };
+
+        // Flush range C ([c00..=c07]) into a completely separate SST + blob file.
+        let mut bc = WriteBatch::default();
+        for i in 0u8..8 {
+            bc.put_cf(cf_id, format!("c{i:02}").as_bytes(), &payload_c);
+        }
+        db.write_batch(&bc, false).expect("write C");
+        db.flush_cf("corestore").expect("flush C");
+
+        let (sst_c_num, blob_c_num) = {
+            let state = db.state.read().unwrap();
+            let cf = state.cf("corestore").unwrap();
+            let sst_c = cf.levels[0]
+                .iter()
+                .find(|s| s.meta.smallest.user_key.as_slice() == b"c00")
+                .expect("sst C");
+            let blob_c = *cf
+                .blob_files
+                .keys()
+                .find(|&&n| n != blob_a_num)
+                .expect("blob C");
+            (sst_c.meta.number, blob_c)
+        };
+        assert_ne!(sst_a_num, sst_c_num);
+        assert_ne!(blob_a_num, blob_c_num);
+
+        // Delete [a00..a06) (leaving a06 and a07 alive) and run targeted range compaction on A.
+        let mut del = WriteBatch::default();
+        del.delete_range_cf(cf_id, b"a00", b"a06");
+        db.write_batch(&del, false).expect("delete_range A");
+
+        db.compact_range_cf("corestore", Some(b"a00"), Some(b"a07"), true)
+            .expect("compact_range A");
+
+        // Old SST A and old blob A must be reclaimed, while SST C and blob C remain identical.
+        assert!(
+            !dir.path().join(format!("{blob_a_num:06}.blob")).exists(),
+            "dead blob file for compacted range A must be unlinked"
+        );
+        assert!(
+            dir.path().join(format!("{sst_c_num:06}.sst")).exists(),
+            "unrelated SST C must remain on disk"
+        );
+        assert!(
+            dir.path().join(format!("{blob_c_num:06}.blob")).exists(),
+            "unrelated blob C must remain on disk"
+        );
+
+        {
+            let state = db.state.read().unwrap();
+            let cf = state.cf("corestore").unwrap();
+            let all_sst_nums: HashSet<u64> = cf
+                .levels
+                .iter()
+                .flat_map(|lvl| lvl.iter().map(|s| s.meta.number))
+                .collect();
+            assert!(
+                !all_sst_nums.contains(&sst_a_num),
+                "old SST A should have been replaced"
+            );
+            assert!(
+                all_sst_nums.contains(&sst_c_num),
+                "unrelated SST C file number must stay untouched"
+            );
+            assert!(
+                !cf.blob_files.contains_key(&blob_a_num),
+                "old blob A should be removed from manifest"
+            );
+            assert!(
+                cf.blob_files.contains_key(&blob_c_num),
+                "unrelated blob C file number must stay untouched"
+            );
+            assert_eq!(
+                cf.blob_files[&blob_c_num].garbage_blob_count, 0,
+                "unrelated blob C must accumulate zero garbage"
+            );
+        }
+
+        for i in 0u8..6 {
+            assert_eq!(
+                db.get_cf("corestore", format!("a{i:02}").as_bytes())
+                    .unwrap(),
+                None
+            );
+        }
+        for i in 6u8..8 {
+            assert_eq!(
+                db.get_cf("corestore", format!("a{i:02}").as_bytes())
+                    .unwrap()
+                    .as_deref(),
+                Some(payload_a.as_slice())
+            );
+        }
+        for i in 0u8..8 {
+            assert_eq!(
+                db.get_cf("corestore", format!("c{i:02}").as_bytes())
+                    .unwrap()
+                    .as_deref(),
+                Some(payload_c.as_slice())
+            );
+        }
+
+        // Reopen read-only to confirm MANIFEST durability and clean recovery.
+        drop(db);
+        let ro = Db::open_read_only(dir.path()).expect("reopen ro");
+        assert_eq!(ro.get_cf("corestore", b"a00").unwrap(), None);
+        assert_eq!(
+            ro.get_cf("corestore", b"a06").unwrap().as_deref(),
+            Some(payload_a.as_slice())
+        );
+        assert_eq!(
+            ro.get_cf("corestore", b"c07").unwrap().as_deref(),
+            Some(payload_c.as_slice())
+        );
+    }
+
+    #[test]
+    fn compact_range_empty_overlap_is_noop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open_rw(dir.path(), &["corestore"]).expect("open");
+        db.set_sync_on_flush(false);
+        let cf_id = db.cf_id("corestore").expect("cf_id");
+
+        let payload = vec![0x55u8; 8 * 1024];
+        let mut b = WriteBatch::default();
+        for i in 0u8..4 {
+            b.put_cf(cf_id, format!("m{i:02}").as_bytes(), &payload);
+        }
+        db.write_batch(&b, false).expect("write");
+        db.flush_cf("corestore").expect("flush");
+
+        let before_next = db.next_file_number.load(Ordering::SeqCst);
+        let (before_ssts, before_blobs) = {
+            let state = db.state.read().unwrap();
+            let cf = state.cf("corestore").unwrap();
+            let ssts: Vec<u64> = cf
+                .levels
+                .iter()
+                .flat_map(|lvl| lvl.iter().map(|s| s.meta.number))
+                .collect();
+            let blobs: Vec<u64> = cf.blob_files.keys().copied().collect();
+            (ssts, blobs)
+        };
+
+        // Ranges strictly below, strictly above, and inverted must all be fast no-ops.
+        db.compact_range_cf("corestore", Some(b"a00"), Some(b"a99"), true)
+            .expect("below");
+        db.compact_range_cf("corestore", Some(b"z00"), Some(b"z99"), true)
+            .expect("above");
+        db.compact_range_cf("corestore", Some(b"m99"), Some(b"m00"), true)
+            .expect("inverted");
+
+        assert_eq!(
+            db.next_file_number.load(Ordering::SeqCst),
+            before_next,
+            "no-op range compaction must not allocate any files"
+        );
+        let (after_ssts, after_blobs) = {
+            let state = db.state.read().unwrap();
+            let cf = state.cf("corestore").unwrap();
+            let ssts: Vec<u64> = cf
+                .levels
+                .iter()
+                .flat_map(|lvl| lvl.iter().map(|s| s.meta.number))
+                .collect();
+            let blobs: Vec<u64> = cf.blob_files.keys().copied().collect();
+            (ssts, blobs)
+        };
+        assert_eq!(after_ssts, before_ssts);
+        assert_eq!(after_blobs, before_blobs);
     }
 }
