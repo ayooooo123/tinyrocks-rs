@@ -16,14 +16,21 @@
 
 ## Usage
 
-Add `tinyrocks` to your `Cargo.toml` (requires Rust 1.90+, edition 2024):
+`tinyrocks` is not published to crates.io (`publish = false`). Add it as a git or path dependency (requires Rust 1.90+, edition 2024):
+
+```toml
+[dependencies]
+tinyrocks = { git = "https://github.com/ayooooo123/tinyrocks-rs" }
+```
+
+`Db::open_rw` and `Db::open_memory` create the `"default"` column family automatically and accept any additional non-default column families:
 
 ```rust
 use std::path::Path;
 use tinyrocks::{Db, ScanDirection, WriteBatch};
 
 fn main() -> tinyrocks::Result<()> {
-    let db = Db::open_rw(Path::new("/tmp/my-tinyrocks-db"), &["default", "corestore"])?;
+    let db = Db::open_rw(Path::new("/tmp/my-tinyrocks-db"), &["corestore"])?;
     let cf_id = db.cf_id("corestore")?;
 
     let mut batch = WriteBatch::default();
@@ -43,7 +50,14 @@ fn main() -> tinyrocks::Result<()> {
 }
 ```
 
-For read-only access or in-memory testing, use `Db::open_read_only(dir)` or `Db::open_memory(&["default"])`.
+### Opening Modes and Error Handling
+
+- `Db::open_rw(dir, cf_names)` — opens or creates a read/write database directory.
+- `Db::open_read_only(dir)` — opens an existing database read-only and replays live WAL files.
+- `Db::open_memory(cf_names)` — creates a process-local in-memory database without touching disk.
+- `tinyrocks::Error` variants: `Io(std::io::Error)`, `Corruption(String)`, `Unsupported(String)`, and `NotFound(String)`.
+
+Tuning setters on `Db` include `set_write_buffer_size`, `set_target_sst_size`, `set_blob_file_size`, and `set_sync_on_flush`.
 
 ## Development and Testing
 
@@ -55,7 +69,7 @@ cargo clippy --lib -- -D warnings
 cargo test --lib
 ```
 
-Run crash/durability boundary tests (requires the `fault-injection` feature, which must never be enabled in normal or build dependencies):
+Run crash/durability boundary tests (requires the `fault-injection` feature, which CI enforces must never be enabled in default, normal, or build dependencies):
 
 ```bash
 cargo test --features fault-injection --test durability_boundaries
