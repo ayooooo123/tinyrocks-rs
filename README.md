@@ -35,13 +35,14 @@ fn main() -> tinyrocks::Result<()> {
     let mut batch = WriteBatch::default();
     batch.put_cf(cf_id, b"k1", b"v1");
     batch.put_cf(cf_id, b"k2", b"v2");
-    batch.delete_range_cf(cf_id, b"a", b"b");
+    batch.delete_range_cf(cf_id, b"k2", b"k3");
     db.write_batch(&batch, false)?;
 
     assert_eq!(db.get_cf("corestore", b"k1")?, Some(b"v1".to_vec()));
+    assert_eq!(db.get_cf("corestore", b"k2")?, None);
 
     let rows = db.scan_cf("corestore", Some(b"k1"), None, ScanDirection::Forward)?;
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 1);
 
     db.flush_cf("corestore")?;
     db.compact_cf("corestore", false)?;
