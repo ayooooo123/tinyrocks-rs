@@ -4,11 +4,10 @@
 
 ## Format Compatibility
 
-`tinyrocks` implements the RocksDB 10.x on-disk subset verified against upstream C++ RocksDB in `tests/rocksdb_interop.rs`:
+`tinyrocks` implements the RocksDB 10.x on-disk subset targeted by `hypercore-storage-rs` (with C++ RocksDB 10.4.2 `format_version(6)` + `XXH3` interoperability verified in `tests/rocksdb_interop.rs`):
 
-- **SSTables:** `BlockBasedTable` format versions `v0` through `v6` (`src/sst.rs`, `src/sst_writer.rs`).
-- **Checksums:** `CRC32C` and `XXH3` / `XXH32` / `XXH64` (`crc32c`, `xxhash-rust`).
-- **Compression:** Snappy read fallback (`src/snappy.rs`).
+- **SSTable reads (`src/sst.rs`):** `BlockBasedTable` format versions `v0` through `v6`, `CRC32C` / `XXH3` / `XXH32` / `XXH64` checksums, and Snappy decompression fallback (`src/snappy.rs`).
+- **SSTable writes (`src/sst_writer.rs`):** `BlockBasedTable` format version `6` (uncompressed, `XXH3` + context checksum).
 - **Integrated BlobDB:** `.blob` file reading, writing, garbage tracking, and compaction relocation (`src/blob.rs`).
 - **Range tombstones:** Range deletions across memtables and SSTables (`src/range_del.rs`).
 - **WAL & MANIFEST:** Write-ahead log recovery, `MANIFEST` / `CURRENT` version edits, and L0/L1 compaction (`src/wal.rs`, `src/manifest.rs`, `src/manifest_writer.rs`).
