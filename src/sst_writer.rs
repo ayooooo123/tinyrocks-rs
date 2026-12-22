@@ -473,6 +473,18 @@ fn build_properties_block(
     put_u64(b"rocksdb.raw.value.size", raw_value_size);
     put_u64(b"rocksdb.tail.start.offset", tail_start_offset);
 
+    // `BlockBasedTableOptions::IndexType::kBinarySearch` (0), encoded as 4-byte LE fixed32
+    // (`table/block_based/block_based_table_builder.cc`). Required by RocksDB 10.x /
+    // rocksdb-native when opening flushed format-v6 SSTs.
+    props.insert(
+        b"rocksdb.block.based.table.index.type",
+        0u32.to_le_bytes().to_vec(),
+    );
+    props.insert(b"rocksdb.block.based.table.prefix.filtering", b"0".to_vec());
+    props.insert(
+        b"rocksdb.block.based.table.whole.key.filtering",
+        if filter_size > 0 { b"1" } else { b"0" }.to_vec(),
+    );
     props.insert(b"rocksdb.column.family.name", cf_name.as_bytes().to_vec());
     props.insert(
         b"rocksdb.comparator",
@@ -494,4 +506,59 @@ fn build_properties_block(
         bb.add(k, &v);
     }
     bb.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sst::decode_standard_block;
+
+    #[test]
+    fn properties_block_includes_binary_search_index_type_and_filtering_flags() {
+        let with_filter = build_properties_block(
+            1,
+            1,
+            "corestore",
+            100,
+            20,
+            64,
+            5,
+            1,
+            5,
+            0,
+            0,
+            50,
+            50,
+            100,
+            5,
+        );
+        let props: BTreeMap<Vec<u8>, Vec<u8>> = decode_standard_block(&with_filter)
+            .expect("decode properties block")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            props.get(b"rocksdb.block.based.table.index.type".as_slice()),
+            Some(&0u32.to_le_bytes().to_vec()),
+            "index type must be 4-byte LE fixed32 kBinarySearch (0)"
+        );
+        assert_eq!(
+            props.get(b"rocksdb.block.based.table.prefix.filtering".as_slice()),
+            Some(&b"0".to_vec())
+        );
+        assert_eq!(
+            props.get(b"rocksdb.block.based.table.whole.key.filtering".as_slice()),
+            Some(&b"1".to_vec())
+        );
+
+        let no_filter =
+            build_properties_block(1, 1, "corestore", 100, 20, 0, 0, 1, 5, 0, 0, 50, 50, 100, 5);
+        let props_nf: BTreeMap<Vec<u8>, Vec<u8>> = decode_standard_block(&no_filter)
+            .expect("decode properties block without filter")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            props_nf.get(b"rocksdb.block.based.table.whole.key.filtering".as_slice()),
+            Some(&b"0".to_vec())
+        );
+    }
 }
