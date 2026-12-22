@@ -849,3 +849,133 @@ fn bench_peartube_workload_tinyrocks_vs_rocksdb() {
         "BENCH (128 MiB video + 5k hits + 5k misses across 6 SSTs): RocksDB write={rocks_write_ms:.1}ms read={rocks_read_ms:.1}ms | tinyrocks write={tiny_write_ms:.1}ms read={tiny_read_ms:.1}ms"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn fcntl_lock_excludes_real_rocksdb_in_both_directions() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe().expect("current test binary");
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Parent holds tinyrocks LOCK -> child running real C++ RocksDB must fail to open.
+    let db = Db::open_rw(dir.path(), &[CF]).expect("tinyrocks open_rw");
+
+    let try_child_rocks_open = || {
+        Command::new(&exe)
+            .args([
+                "--exact",
+                "lock_helper_child_rocksdb",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("TINYROCKS_LOCK_HELPER_DIR", dir.path())
+            .env("TINYROCKS_LOCK_HELPER_MODE", "try_open")
+            .output()
+            .expect("spawn rocksdb try_open helper")
+    };
+
+    let out = try_child_rocks_open();
+    assert!(
+        !out.status.success(),
+        "real RocksDB in another process unexpectedly opened a dir locked by tinyrocks! stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. A failed second same-process tinyrocks open must reject with WouldBlock AND must NOT
+    //    close an fd to LOCK and silently drop the first handle's cross-process fcntl lock.
+    match Db::open_rw(dir.path(), &[CF]) {
+        Err(tinyrocks::Error::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock),
+        Ok(_) => panic!("expected WouldBlock on same-process second open, got Ok"),
+        Err(other) => panic!("expected WouldBlock on same-process second open, got {other:?}"),
+    }
+    let out_after_dup = try_child_rocks_open();
+    assert!(
+        !out_after_dup.status.success(),
+        "failed same-process tinyrocks open silently released the fcntl LOCK!"
+    );
+
+    // 3. Dropping tinyrocks releases LOCK -> child RocksDB opens cleanly.
+    drop(db);
+    let out_after_drop = try_child_rocks_open();
+    assert!(
+        out_after_drop.status.success(),
+        "child RocksDB should open after tinyrocks drops LOCK: stderr={}",
+        String::from_utf8_lossy(&out_after_drop.stderr)
+    );
+
+    // 4. Child holds real C++ RocksDB LOCK -> parent tinyrocks must fail with WouldBlock.
+    let mut child = Command::new(&exe)
+        .args([
+            "--exact",
+            "lock_helper_child_rocksdb",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("TINYROCKS_LOCK_HELPER_DIR", dir.path())
+        .env("TINYROCKS_LOCK_HELPER_MODE", "hold")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rocksdb hold helper");
+
+    let mut child_stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = child_stdout.read_line(&mut line).expect("read child ready");
+        assert!(n > 0, "child exited before holding RocksDB LOCK");
+        if line.trim() == "READY" {
+            break;
+        }
+    }
+
+    match Db::open_rw(dir.path(), &[CF]) {
+        Err(tinyrocks::Error::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        }
+        Ok(_) => panic!("expected tinyrocks WouldBlock while child RocksDB holds LOCK, got Ok"),
+        Err(other) => {
+            panic!("expected tinyrocks WouldBlock while child RocksDB holds LOCK, got {other:?}")
+        }
+    }
+
+    // 5. Release child RocksDB -> parent tinyrocks opens cleanly.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"done\n");
+    }
+    let status = child.wait().expect("wait child");
+    assert!(status.success(), "child hold helper failed: {status}");
+    Db::open_rw(dir.path(), &[CF]).expect("tinyrocks opens cleanly after child RocksDB exits");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn lock_helper_child_rocksdb() {
+    use std::io::Read;
+
+    let Some(dir) = std::env::var_os("TINYROCKS_LOCK_HELPER_DIR") else {
+        return;
+    };
+    let mode = std::env::var("TINYROCKS_LOCK_HELPER_MODE").unwrap_or_default();
+    let mut table = BlockBasedOptions::default();
+    table.set_block_size(8192);
+    table.set_format_version(6);
+    let mut cf_opts = Options::default();
+    cf_opts.set_block_based_table_factory(&table);
+    let mut db_opts = Options::default();
+    db_opts.create_if_missing(true);
+    db_opts.create_missing_column_families(true);
+
+    let db = DB::open_cf_with_opts(&db_opts, std::path::Path::new(&dir), [(CF, cf_opts)])
+        .expect("child RocksDB open");
+    if mode == "hold" {
+        println!("READY");
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    }
+    drop(db);
+}

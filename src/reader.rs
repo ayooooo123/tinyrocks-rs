@@ -226,7 +226,6 @@ pub struct Db {
     dir: PathBuf,
     memory: bool,
     read_only: bool,
-    _lock_file: Option<File>,
     manifest_name: String,
     next_file_number: AtomicU64,
     wal_recovery_corruption: Option<String>,
@@ -240,6 +239,8 @@ pub struct Db {
     target_sst_bytes: AtomicUsize,
     sync_on_flush: AtomicBool,
     cancel_compaction: AtomicBool,
+    // Declared last so WAL, SST, and blob file handles drop before `LOCK` is released.
+    _lock_file: Option<LockGuard>,
 }
 
 impl Db {
@@ -285,7 +286,6 @@ impl Db {
             dir: PathBuf::new(),
             memory: true,
             read_only: false,
-            _lock_file: None,
             manifest_name: String::new(),
             next_file_number: AtomicU64::new(1),
             wal_recovery_corruption: None,
@@ -308,6 +308,7 @@ impl Db {
             target_sst_bytes: AtomicUsize::new(DEFAULT_TARGET_L1_SST_BYTES),
             sync_on_flush: AtomicBool::new(true),
             cancel_compaction: AtomicBool::new(false),
+            _lock_file: None,
         })
     }
 
@@ -368,14 +369,7 @@ impl Db {
         let lock_file = if read_only {
             None
         } else {
-            let lf = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(dir.join("LOCK"))?;
-            try_lock_exclusive(&lf)?;
-            Some(lf)
+            Some(LockGuard::acquire(&dir.join("LOCK"))?)
         };
 
         let current_path = dir.join("CURRENT");
@@ -748,7 +742,6 @@ impl Db {
             dir: dir.to_path_buf(),
             memory: false,
             read_only,
-            _lock_file: lock_file,
             manifest_name,
             next_file_number: AtomicU64::new(next_file_number),
             wal_recovery_corruption,
@@ -771,6 +764,7 @@ impl Db {
             target_sst_bytes: AtomicUsize::new(DEFAULT_TARGET_L1_SST_BYTES),
             sync_on_flush: AtomicBool::new(true),
             cancel_compaction: AtomicBool::new(false),
+            _lock_file: lock_file,
         })
     }
 
@@ -2802,28 +2796,72 @@ fn insert_if_newer(
     }
 }
 
-fn try_lock_exclusive(file: &File) -> Result<()> {
-    #[cfg(target_os = "android")]
-    {
-        use std::os::fd::AsRawFd;
+/// Exclusive database `LOCK` handle compatible with C++ RocksDB's `PosixEnv::LockFile`.
+///
+/// On Unix, RocksDB acquires POSIX `fcntl(F_SETLK)` write locks rather than `flock(2)`,
+/// which are separate lock tables on Linux/Android. Because POSIX `fcntl` locks are
+/// per-process and released whenever *any* fd to the same inode is closed, we also track
+/// held `(dev, ino)` pairs in-process and reject duplicate opens via `stat(2)` *before*
+/// opening a second fd.
+#[cfg(unix)]
+struct LockGuard {
+    key: (u64, u64),
+    file: Option<File>,
+}
 
-        // Rust's std `File::try_lock` stubs out 32-bit Android (`armv7-linux-androideabi`)
-        // with `Unsupported`; calling Bionic's `flock(2)` directly works on all Android ABIs.
-        const LOCK_EX: i32 = 2;
-        const LOCK_NB: i32 = 4;
-        unsafe extern "C" {
-            fn flock(fd: i32, operation: i32) -> i32;
+#[cfg(unix)]
+static HELD_LOCKS: std::sync::LazyLock<Mutex<HashSet<(u64, u64)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(unix)]
+impl LockGuard {
+    fn acquire(path: &Path) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+
+        let mut held = HELD_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(meta) = std::fs::metadata(path) {
+            let key = (meta.dev(), meta.ino());
+            if held.contains(&key) {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "LOCK is already held by another handle in this process",
+                )));
+            }
         }
+
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        let meta = file.metadata()?;
+        let key = (meta.dev(), meta.ino());
+        if held.contains(&key) {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "LOCK is already held by another handle in this process",
+            )));
+        }
+
+        // SAFETY: `libc::flock` is a plain C struct; zeroing initializes any platform-specific fields.
+        let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+        fl.l_type = libc::F_WRLCK as _;
+        fl.l_whence = libc::SEEK_SET as _;
+        fl.l_start = 0;
+        fl.l_len = 0;
+
         loop {
-            // SAFETY: `file` owns a valid open file descriptor for the duration of this call.
-            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            // SAFETY: `file` owns a valid open fd and `fl` is a valid `libc::flock`.
+            let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl) };
             if rc == 0 {
-                return Ok(());
+                break;
             }
             let err = std::io::Error::last_os_error();
-            match err.kind() {
-                std::io::ErrorKind::Interrupted => continue,
-                std::io::ErrorKind::WouldBlock => {
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EACCES) | Some(libc::EAGAIN) => {
                     return Err(Error::Io(std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
                         "LOCK is already held by another process",
@@ -2832,11 +2870,40 @@ fn try_lock_exclusive(file: &File) -> Result<()> {
                 _ => return Err(Error::Io(err)),
             }
         }
+
+        held.insert(key);
+        Ok(Self {
+            key,
+            file: Some(file),
+        })
     }
-    #[cfg(not(target_os = "android"))]
-    {
+}
+
+#[cfg(unix)]
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let mut held = HELD_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.file.take());
+        held.remove(&self.key);
+    }
+}
+
+#[cfg(not(unix))]
+struct LockGuard {
+    _file: File,
+}
+
+#[cfg(not(unix))]
+impl LockGuard {
+    fn acquire(path: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
         match file.try_lock() {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(Self { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "LOCK is already held by another process",

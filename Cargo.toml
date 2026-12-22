@@ -14,6 +14,9 @@ fault-injection = []
 crc32c = "0.6"
 xxhash-rust = { version = "0.8", features = ["xxh3", "xxh32", "xxh64"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rocksdb = { version = "0.24", default-features = false, features = ["snappy", "bindgen-runtime"] }
 tempfile = "3"
