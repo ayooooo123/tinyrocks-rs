@@ -3856,4 +3856,58 @@ mod tests {
         assert_eq!(after_ssts, before_ssts);
         assert_eq!(after_blobs, before_blobs);
     }
+
+    /// A tombstone in a selected SST may cover a key outside the requested range whose old
+    /// value lives in an SST that the range does not touch. Dropping the tombstone without
+    /// also compacting that SST would bring the deleted key back.
+    #[test]
+    fn compact_range_does_not_resurrect_keys_deleted_outside_the_range() {
+        for use_range_delete in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = Db::open_rw(dir.path(), &["corestore"]).expect("open");
+            db.set_sync_on_flush(false);
+            let cf_id = db.cf_id("corestore").expect("cf_id");
+
+            // Older SST [k031, k040], fully outside the compacted range.
+            let mut old = WriteBatch::default();
+            old.put_cf(cf_id, b"k031", b"deleted later");
+            old.put_cf(cf_id, b"k040", b"live");
+            db.write_batch(&old, false).expect("write old");
+            db.flush_cf("corestore").expect("flush old");
+
+            // Newer SST starts inside the range and deletes k031 outside it.
+            let mut new = WriteBatch::default();
+            new.put_cf(cf_id, b"k020", b"in range");
+            if use_range_delete {
+                new.delete_range_cf(cf_id, b"k030", b"k035");
+            } else {
+                new.delete_cf(cf_id, b"k031");
+            }
+            db.write_batch(&new, false).expect("write new");
+            db.flush_cf("corestore").expect("flush new");
+            assert_eq!(db.get_cf("corestore", b"k031").unwrap(), None);
+
+            db.compact_range_cf("corestore", Some(b"k010"), Some(b"k025"), false)
+                .expect("compact_range");
+
+            let check = |db: &Db| {
+                assert_eq!(
+                    db.get_cf("corestore", b"k031").unwrap(),
+                    None,
+                    "deleted key came back (use_range_delete={use_range_delete})"
+                );
+                assert_eq!(
+                    db.get_cf("corestore", b"k020").unwrap().as_deref(),
+                    Some(b"in range".as_slice())
+                );
+                assert_eq!(
+                    db.get_cf("corestore", b"k040").unwrap().as_deref(),
+                    Some(b"live".as_slice())
+                );
+            };
+            check(&db);
+            drop(db);
+            check(&Db::open_read_only(dir.path()).expect("reopen"));
+        }
+    }
 }

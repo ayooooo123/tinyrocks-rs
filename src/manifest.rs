@@ -572,3 +572,44 @@ fn skip_blob_custom_fields(input: &mut &[u8], label: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Column family ids must never be reused, even after the highest one is dropped, so
+    /// `max_column_family` may only grow.
+    #[test]
+    fn max_column_family_never_decreases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        drop(crate::Db::open_rw(dir.path(), &[]).expect("open"));
+        let mut state = VersionState::load(dir.path()).expect("load");
+
+        // An add record without its own max_column_family field still raises the maximum.
+        state
+            .apply(VersionEdit {
+                column_family: 5,
+                column_family_add: Some("five".into()),
+                ..Default::default()
+            })
+            .expect("add");
+        assert_eq!(state.max_column_family, 5);
+
+        state
+            .apply(VersionEdit {
+                column_family: 5,
+                column_family_drop: true,
+                ..Default::default()
+            })
+            .expect("drop");
+        assert_eq!(state.max_column_family, 5);
+
+        state
+            .apply(VersionEdit {
+                max_column_family: Some(3),
+                ..Default::default()
+            })
+            .expect("lower max");
+        assert_eq!(state.max_column_family, 5);
+    }
+}
