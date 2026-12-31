@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -2481,9 +2482,20 @@ impl Db {
         let cf = state.cf(cf_name)?;
         let mut merged: BTreeMap<Vec<u8>, (u64, ValueType, Vec<u8>)> = BTreeMap::new();
 
-        for (ik, mv) in &cf.memtable.entries {
-            if !in_bounds(&ik.user_key, lower, upper) {
-                continue;
+        // Versions of one key sort newest first, so this seeks to the newest version of `lower`.
+        let from = lower.map_or(Bound::Unbounded, |lo| {
+            Bound::Included(InternalKey::new(
+                lo.to_vec(),
+                crate::keys::MAX_SEQUENCE_NUMBER,
+                ValueType::Unknown,
+            ))
+        });
+        // The end is tested per row: `BTreeMap::range` panics when `lower` is above `upper`.
+        for (ik, mv) in cf.memtable.entries.range((from, Bound::Unbounded)) {
+            #[cfg(test)]
+            SCANNED_ROWS.with(|rows| rows.set(rows.get() + 1));
+            if upper.is_some_and(|hi| ik.user_key.as_slice() >= hi) {
+                break;
             }
             let (vt, val) = match mv {
                 MemValue::Value(v) => (ValueType::Value, v.clone()),
@@ -3076,18 +3088,10 @@ fn cleanup_orphan_files(
     }
 }
 
-fn in_bounds(key: &[u8], lower: Option<&[u8]>, upper: Option<&[u8]>) -> bool {
-    if let Some(lo) = lower
-        && key < lo
-    {
-        return false;
-    }
-    if let Some(hi) = upper
-        && key >= hi
-    {
-        return false;
-    }
-    true
+#[cfg(test)]
+thread_local! {
+    /// Memtable rows that `scan_cf` visited on this thread.
+    static SCANNED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn insert_if_newer(
@@ -3228,6 +3232,142 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::time::{Duration, Instant};
+
+    /// Every pair of bounds, in both directions, on random writes, deletes, range deletes and
+    /// flushes. The keys are prefixes of each other, so many sit right at an edge of a range.
+    #[test]
+    fn a_bounded_scan_returns_the_rows_of_a_full_scan_inside_its_bounds() {
+        let mut keys: Vec<Vec<u8>> = vec![Vec::new()];
+        for len in 1..=3u32 {
+            for n in 0..3usize.pow(len) {
+                let digit = |at: u32| [0x00, b'a', 0xff][n / 3usize.pow(at) % 3];
+                keys.push((0..len).map(digit).collect());
+            }
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) as usize % below
+        };
+        let (mut repeated, mut in_both) = (0, 0);
+        for round in 0..12 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = Db::open_rw(dir.path(), &["default"]).expect("open");
+            let cf_id = db.cf_id("default").expect("cf_id");
+            let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            for step in 0..160 {
+                let key = &keys[1 + random(keys.len() - 1)];
+                let mut batch = WriteBatch::default();
+                match random(20) {
+                    0 => db.flush_cf("default").expect("flush"),
+                    1 => {
+                        let other = &keys[1 + random(keys.len() - 1)];
+                        let (start, end) = (key.min(other), key.max(other));
+                        if start < end {
+                            batch.delete_range_cf(cf_id, start, end);
+                            model.retain(|k, _| k < start || k >= end);
+                        }
+                    }
+                    2..=6 => {
+                        batch.delete_cf(cf_id, key);
+                        model.remove(key);
+                    }
+                    _ => {
+                        let value = format!("{round}/{step}").into_bytes();
+                        batch.put_cf(cf_id, key, &value);
+                        model.insert(key.clone(), value);
+                    }
+                }
+                if !batch.is_empty() {
+                    db.write_batch(&batch, false).expect("write");
+                }
+            }
+            {
+                let state = db.state.read().expect("state");
+                let cf = state.cf("default").expect("cf");
+                let rows: Vec<&Vec<u8>> = cf.memtable.entries.keys().map(|k| &k.user_key).collect();
+                repeated += rows.windows(2).filter(|pair| pair[0] == pair[1]).count();
+                for sst in cf.levels.iter().flatten() {
+                    for entry in sst.reader.scan_range(None, None).expect("sst rows") {
+                        let on_disk = ParsedInternalKey::parse(&entry.internal_key).expect("key");
+                        in_both += rows.iter().filter(|k| **k == on_disk.user_key).count();
+                    }
+                }
+            }
+
+            let full = db
+                .scan_cf("default", None, None, ScanDirection::Forward)
+                .expect("full scan");
+            assert_eq!(full, model.into_iter().collect::<Vec<_>>());
+            let bounds: Vec<Option<&[u8]>> = std::iter::once(None)
+                .chain(keys.iter().map(|key| Some(key.as_slice())))
+                .collect();
+            for &lower in &bounds {
+                for &upper in &bounds {
+                    let mut want: Vec<_> = full
+                        .iter()
+                        .filter(|(k, _)| lower.is_none_or(|lo| k.as_slice() >= lo))
+                        .filter(|(k, _)| upper.is_none_or(|hi| k.as_slice() < hi))
+                        .cloned()
+                        .collect();
+                    for direction in [ScanDirection::Forward, ScanDirection::Reverse] {
+                        let got = db
+                            .scan_cf("default", lower, upper, direction)
+                            .expect("bounded scan");
+                        assert_eq!(got, want, "round {round}: {lower:?}..{upper:?}");
+                        want.reverse();
+                    }
+                }
+            }
+        }
+        assert!(repeated > 0, "control: one key has several rows in memory");
+        assert!(
+            in_both > 0,
+            "control: one key has rows in memory and on disk"
+        );
+    }
+
+    #[test]
+    fn a_bounded_scan_visits_only_the_memtable_rows_of_its_range() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open_rw(dir.path(), &["default"]).expect("open");
+        let cf_id = db.cf_id("default").expect("cf_id");
+        for value in [b"old", b"new"] {
+            let mut batch = WriteBatch::default();
+            for i in 0..1_000 {
+                batch.put_cf(cf_id, format!("key/{i:04}").as_bytes(), value);
+            }
+            db.write_batch(&batch, false).expect("write");
+        }
+        // Two versions of each key, and one row past the end when there is one.
+        let cases = [
+            (None, None, 1_000, 2_000),
+            (Some("key/0500"), Some("key/0503"), 3, 7),
+            (Some("key/0997"), None, 3, 6),
+            (None, Some("key/0003"), 3, 7),
+            (Some("key/0500"), Some("key/0500"), 0, 1),
+            (Some("key/0503"), Some("key/0500"), 0, 1),
+        ];
+        for direction in [ScanDirection::Forward, ScanDirection::Reverse] {
+            for (lower, upper, found, visited) in cases {
+                SCANNED_ROWS.with(|rows| rows.set(0));
+                let got = db
+                    .scan_cf(
+                        "default",
+                        lower.map(str::as_bytes),
+                        upper.map(str::as_bytes),
+                        direction,
+                    )
+                    .expect("scan");
+                assert_eq!(got.len(), found, "{lower:?}..{upper:?}");
+                assert!(got.iter().all(|(_, value)| value == b"new"));
+                let rows = SCANNED_ROWS.with(|rows| rows.get());
+                assert_eq!(rows, visited, "{lower:?}..{upper:?}");
+            }
+        }
+    }
 
     #[test]
     fn exclusive_lock_rejects_second_writer_until_dropped() {
